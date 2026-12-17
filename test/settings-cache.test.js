@@ -26,7 +26,7 @@ test('the settings section seeds its first render from the cached snapshot', () 
 
 test('a reading is cached only when it succeeded', () => {
   const section = CLIENT.slice(CLIENT.indexOf('function SettingsSection'), CLIENT.indexOf('function SettingsSection') + 3000)
-  assert.match(section, /if \(result\.body\.reading\.status === 'ok'\) writeCachedSnapshot\(result\.body\)/)
+  assert.match(section, /if \(body\.reading\.status === 'ok'\) writeCachedSnapshot\(body\)/)
 })
 
 test('reading the cache never throws, whatever the storage does', () => {

@@ -6,14 +6,15 @@
  * or touch a browser profile the user actually browses in.
  */
 
+import { createHash } from 'node:crypto'
 import { read as readOpenDesign, sourceLine as openDesignSource } from './adapters/opendesign.js'
 import {
   KEYS,
   controlKeyFromDisk,
   maskCookie,
   openDesignCookie,
+  revokeCookie,
   writeRecord,
-  clearRecord,
 } from './lib/credentials.js'
 import { createStore } from './lib/store.js'
 import { describeError, echo } from './lib/http.js'
@@ -69,36 +70,74 @@ export function apply(ctx) {
     cooldownMs: DEFAULT_COOLDOWN_SEC * 1000,
   })
 
-  /** Resolve the reading, bypassing the cache policy. */
-  const readProvider = async () => {
+  /** Resolve the reading for one credentials snapshot, bypassing the cache policy. */
+  const readProvider = async (fingerprint) => readOpenDesign({
+    source: 'auto',
+    cookie: fingerprint.cookie,
+    controlKey: fingerprint.controlKey,
+  })
+
+  /**
+   * A stable tag for the current credential pair.
+   *
+   * The client keeps the last good snapshot in localStorage across restarts, so
+   * the tag has to survive a restart too; a process counter would not. Two
+   * different accounts produce two different tags, which is what lets the
+   * browser drop a cache written under the previous account.
+   */
+  const tagOf = (cookie, controlKey) => createHash('sha256')
+    .update(JSON.stringify([cookie ?? '', controlKey ?? '']))
+    .digest('hex')
+    .slice(0, 16)
+
+  /** Read the credential pair as it exists right now, with its tag. */
+  const credentialsNow = async () => {
     const cookie = await openDesignCookie(credentials)
     const disk = controlKeyFromDisk()
-    return readOpenDesign({
-      source: 'auto',
-      cookie,
-      controlKey: disk.ok ? disk.controlKey : null,
-    })
+    const controlKey = disk.ok ? disk.controlKey : null
+    return { cookie, disk, controlKey, tag: tagOf(cookie, controlKey) }
   }
 
+  // The epoch increases whenever the credential pair changes, whether through
+  // this plugin's own routes or because ~/.amr/config.json was rewritten by the
+  // vendor CLI. Responses carry it so an older in-flight reply cannot be taken
+  // for the current account.
   let credentialRevision = 0
+  let activeTag = null
+
+  /** This plugin changed its own stored credential (login, bind, sign-out). */
   function credentialsChanged() {
     credentialRevision += 1
+    activeTag = null
     store.invalidate(PROVIDER)
   }
 
   /**
-   * Refresh, subject to the store's policy.
+   * Bring the store in line with the credentials on disk and resolve a reading.
    * @param {{ force?: boolean, intervalSec?: number }} [options]
+   * @returns {Promise<{ reading: object, epoch: number, tag: string, cookie: string | null, disk: object }>}
    */
-  const refresh = async (options = {}) => {
+  const refreshState = async (options = {}) => {
+    const fingerprint = await credentialsNow()
+    if (activeTag === null) {
+      activeTag = fingerprint.tag
+    } else if (activeTag !== fingerprint.tag) {
+      // The pair changed without going through our routes: the vendor CLI was
+      // pointed at another account, or the stored cookie was replaced elsewhere.
+      activeTag = fingerprint.tag
+      credentialRevision += 1
+      store.invalidate(PROVIDER)
+    }
     if (options.force === true) store.clearCooldown(PROVIDER)
     const intervalMs = (options.intervalSec ?? DEFAULT_MIN_INTERVAL_SEC) * 1000
-    if (options.force !== true && !store.mayAutoRefresh(PROVIDER, intervalMs)) return store.get(PROVIDER)
+    if (options.force !== true && !store.mayAutoRefresh(PROVIDER, intervalMs)) {
+      return { reading: store.get(PROVIDER), epoch: credentialRevision, tag: activeTag, cookie: fingerprint.cookie, disk: fingerprint.disk }
+    }
     const revision = credentialRevision
-    return store.coalesce(PROVIDER, async () => {
+    const outcome = await store.coalesce(PROVIDER, async () => {
       let reading
       try {
-        reading = await readProvider()
+        reading = await readProvider(fingerprint)
       } catch (error) {
         reading = {
           provider: PROVIDER,
@@ -112,29 +151,40 @@ export function apply(ctx) {
           queriedAt: Date.now(),
         }
       }
-      if (revision !== credentialRevision) return store.get(PROVIDER)
+      if (revision !== credentialRevision) return { stale: true }
       if (reading.status === 'ok') store.recordSuccess(PROVIDER, reading)
       else store.recordFailure(PROVIDER, reading)
-      return store.get(PROVIDER)
+      return { stale: false }
     })
+    // This read belonged to a credential pair that is already gone. Answer the
+    // caller with the current account's reading instead of a half-empty one.
+    if (outcome?.stale === true) return refreshState({ ...options, force: false })
+    return { reading: store.get(PROVIDER), epoch: credentialRevision, tag: activeTag, cookie: fingerprint.cookie, disk: fingerprint.disk }
   }
+
+  /**
+   * Refresh, subject to the store's policy.
+   * @param {{ force?: boolean, intervalSec?: number }} [options]
+   */
+  const refresh = async (options = {}) => (await refreshState(options)).reading
 
   /** A snapshot payload for the panel. */
   const snapshotOf = async (options = {}) => {
-    const reading = await refresh(options)
+    const state = await refreshState(options)
+    const reading = state.reading
+    const disk = state.disk
     return {
       provider: PROVIDER,
       reading,
       burnRate: store.burnRate(PROVIDER),
-      session: maskCookie(await openDesignCookie(credentials)),
-      controlKey: (() => {
-        const disk = controlKeyFromDisk()
-        return { set: disk.ok, tail: disk.ok ? disk.controlKey.slice(-4) : '', path: disk.path, reason: disk.reason }
-      })(),
+      session: maskCookie(state.cookie),
+      controlKey: { set: disk.ok, tail: disk.ok ? disk.controlKey.slice(-4) : '', path: disk.path, reason: disk.reason },
       login: loginFlow.loginStatus(),
       sourceLine: openDesignSource(reading),
       minIntervalSec: DEFAULT_MIN_INTERVAL_SEC,
       asOf: Date.now(),
+      credentialTag: state.tag,
+      epoch: state.epoch,
     }
   }
 
@@ -234,7 +284,14 @@ export function apply(ctx) {
     }, 'credential route')
 
     mount(PATHS.logout, ['POST'], async () => {
-      await clearRecord(credentials, KEYS['opendesign-session'])
+      // Replace the own record with a revocation marker rather than deleting it:
+      // with no own record, reading would fall back to an older key's cookie and
+      // sign the user back in. A failed write must not look like a sign-out.
+      try {
+        await revokeCookie(credentials)
+      } catch (error) {
+        return json({ ok: false, message: `无法清除本机浏览器会话：${describeError(error)}` }, 500)
+      }
       credentialsChanged()
       return json({ ok: true })
     }, 'logout route')

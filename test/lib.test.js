@@ -125,12 +125,23 @@ test('controlKeyFromDisk reports a missing file instead of throwing', () => {
   assert.match(String(result.reason), /没有/)
 })
 
-test('controlKeyFromDisk picks the only profile when the named one is absent', () => {
-  const config = JSON.stringify({ profiles: { prod: { controlKey: 'vela_ctrl_test1234', apiUrl: 'https://api.example' } } })
-  const result = controlKeyFromDisk({ AMR_HOME: '' , OPEN_DESIGN_AMR_PROFILE: 'nope' }, () => config)
+test('controlKeyFromDisk picks the only profile when no profile was explicitly named', () => {
+  const config = JSON.stringify({ profiles: { work: { controlKey: 'vela_ctrl_test1234', apiUrl: 'https://api.example' } } })
+  const result = controlKeyFromDisk({ AMR_HOME: '' }, () => config)
   assert.equal(result.ok, true)
   assert.equal(result.controlKey, 'vela_ctrl_test1234')
   assert.equal(result.apiUrl, 'https://api.example')
+})
+
+test('controlKeyFromDisk never substitutes another account for an explicitly named missing profile', () => {
+  // One profile on disk is still not the one the caller asked for.
+  const config = JSON.stringify({ profiles: { work: { controlKey: 'vela_ctrl_test1234' } } })
+  const explicit = controlKeyFromDisk({ OPEN_DESIGN_AMR_PROFILE: 'nope' }, () => config)
+  assert.equal(explicit.ok, false)
+  assert.equal(explicit.controlKey, null)
+  assert.match(String(explicit.reason), /没有「nope」档案/)
+  const viaVela = controlKeyFromDisk({ VELA_PROFILE: 'nope' }, () => config)
+  assert.equal(viaVela.ok, false)
 })
 
 test('controlKeyFromDisk refuses to choose between two profiles', () => {
@@ -143,4 +154,6 @@ test('controlKeyFromDisk refuses to choose between two profiles', () => {
 test('maskCookie exposes only the tail', () => {
   assert.deepEqual(maskCookie(null), { set: false, tail: '' })
   assert.deepEqual(maskCookie('session=abcdefgh7890'), { set: true, tail: '7890' })
+  // A real harvested header ends with URL-encoded padding and a semicolon.
+  assert.deepEqual(maskCookie('session=abcDEF%3D%3D; other=x'), { set: true, tail: 'cDEF' })
 })

@@ -935,7 +935,20 @@ window.__ModuleLoader__.load({
      */
     const STALE_AFTER_MS = 3 * 60 * 1000
 
-    /** Read the cached snapshot for one provider, or null when unusable. */
+    /** Remove the cached snapshot; used when the credential pair changes. */
+    function clearCachedSnapshot() {
+      try {
+        window.localStorage.removeItem(SNAPSHOT_CACHE_KEY)
+      } catch {}
+    }
+
+    /**
+     * Read the cached snapshot, or null when unusable.
+     *
+     * A cache written before credential tags existed is discarded, and an entry
+     * whose tag does not match its own body is treated as corrupt: showing one
+     * account's numbers under another account is worse than a cold start.
+     */
     function readCachedSnapshot() {
       try {
         const raw = window.localStorage.getItem(SNAPSHOT_CACHE_KEY)
@@ -945,27 +958,69 @@ window.__ModuleLoader__.load({
         if (parsed.provider !== 'opendesign') return null
         if (typeof parsed.at !== 'number' || Date.now() - parsed.at > CACHE_MAX_AGE_MS) return null
         if (parsed.body === null || typeof parsed.body !== 'object') return null
+        if (typeof parsed.credentialTag !== 'string' || parsed.credentialTag === '') return null
+        if (parsed.body.credentialTag !== parsed.credentialTag) return null
         return parsed
       } catch {
         return null
       }
     }
 
-    /** Persist the last good snapshot for the conversation pill. */
+    /** Persist the last good snapshot, stamped with when the data was sampled. */
     function writeCachedSnapshot(body) {
-      const { reading } = body
-      const usage = reading?.usage
+      const reading = body?.reading
+      if (reading?.status !== 'ok' || typeof body.credentialTag !== 'string' || body.credentialTag === '') return
+      const usage = reading.usage
       const cachedBody = Array.isArray(usage?.recent) ? {
         ...body,
-        reading: { ...reading, usage: { ...usage, recent: usage.recent.map(({ model, at }) => ({ model, at })) } },
+        reading: {
+          ...reading,
+          usage: {
+            ...usage,
+            recent: usage.recent.map(({ model, at, initiator }) => ({ model, at, initiator })),
+          },
+        },
       } : body
       try {
         window.localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify({
           provider: 'opendesign',
-          at: Date.now(),
+          // Age is measured from the sample, not from when this browser happened
+          // to receive it: a cached host reading would otherwise look brand new.
+          at: typeof reading.queriedAt === 'number' ? reading.queriedAt : Date.now(),
+          credentialTag: body.credentialTag,
           body: cachedBody,
         }))
       } catch {}
+    }
+
+    /*
+     * Credential changes are broadcast so the pill does not keep showing the
+     * previous account until its next poll. The same-tab event goes through the
+     * local listener set; other tabs and windows hear it over BroadcastChannel.
+     */
+    const CREDENTIAL_CHANNEL = 'opendesign-runway.credentials'
+    const TAB_ID = Math.random().toString(36).slice(2)
+    const credentialListeners = new Set()
+    let credentialChannel = null
+    try {
+      if (typeof BroadcastChannel === 'function') {
+        credentialChannel = new BroadcastChannel(CREDENTIAL_CHANNEL)
+        credentialChannel.onmessage = (event) => {
+          clearCachedSnapshot()
+          const message = event.data !== null && typeof event.data === 'object' ? event.data : {}
+          for (const listener of credentialListeners) listener(message)
+        }
+      }
+    } catch {}
+    function subscribeCredentialChange(listener) {
+      credentialListeners.add(listener)
+      return () => { credentialListeners.delete(listener) }
+    }
+    function publishCredentialChange(kind) {
+      clearCachedSnapshot()
+      const message = { kind, origin: TAB_ID, at: Date.now() }
+      try { credentialChannel?.postMessage(message) } catch {}
+      for (const listener of credentialListeners) listener(message)
     }
 
     function snapshotPath(force, seconds) {
@@ -1031,20 +1086,36 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const { mode, indicator, refreshSeconds, details } = usePrefs()
       const anchor = React.useRef(null)
+      const requestSeq = React.useRef(0)
+      const seenEpoch = React.useRef(null)
 
       const load = React.useCallback(async (refresh) => {
         if (provider === null) return
+        const seq = ++requestSeq.current
         try {
           const result = await call(snapshotPath(refresh, refreshSeconds))
-          if (result.body) {
-            setSnapshot(result.body)
-            setStale(false)
-            setError(null)
-            // Only a real reading is worth caching; a failure keeps the old one.
-            if (result.body.reading?.status === 'ok') writeCachedSnapshot(result.body)
-          } else setError(`快照不可用（HTTP ${result.status}）`)
+          const body = result.ok ? result.body : null
+          if (body == null || typeof body.reading !== 'object' || body.reading === null
+            || typeof body.credentialTag !== 'string') {
+            if (seq === requestSeq.current) setError(`快照不可用（HTTP ${result.status}）`)
+            return
+          }
+          // An older in-flight reply must not overwrite a newer one, and a reply
+          // from the previous account (lower epoch) must not be taken as current.
+          if (seq !== requestSeq.current) return
+          if (typeof body.epoch === 'number' && seenEpoch.current !== null && body.epoch < seenEpoch.current) return
+          if (typeof body.epoch === 'number') seenEpoch.current = body.epoch
+          const previous = readCachedSnapshot()
+          if (previous !== null && previous.credentialTag !== body.credentialTag) clearCachedSnapshot()
+          setSnapshot(body)
+          const sampledAt = typeof body.reading.queriedAt === 'number'
+            ? body.reading.queriedAt
+            : (typeof body.asOf === 'number' ? body.asOf : Date.now())
+          setStale(Date.now() - sampledAt > STALE_AFTER_MS)
+          setError(null)
+          if (body.reading.status === 'ok') writeCachedSnapshot(body)
         } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+          if (seq === requestSeq.current) setError(cause instanceof Error ? cause.message : String(cause))
         }
       }, [provider, refreshSeconds])
 
@@ -1054,6 +1125,33 @@ window.__ModuleLoader__.load({
           if (document.visibilityState === 'visible') return load(false)
         }, Number(refreshSeconds) * 1000)
       }, [provider, load, refreshSeconds])
+
+      React.useEffect(() => {
+        if (provider === null) return undefined
+        return subscribeCredentialChange(() => {
+          // Drop the old account's numbers and any reply still in flight, then
+          // read the current account right away instead of waiting for a poll.
+          requestSeq.current += 1
+          seenEpoch.current = null
+          setSnapshot(null)
+          setStale(false)
+          setError(null)
+          void load(false)
+        })
+      }, [provider, load])
+
+      React.useEffect(() => {
+        if (provider === null) return undefined
+        const wake = () => {
+          if (document.visibilityState === 'visible') void load(false)
+        }
+        document.addEventListener('visibilitychange', wake)
+        window.addEventListener('focus', wake)
+        return () => {
+          document.removeEventListener('visibilitychange', wake)
+          window.removeEventListener('focus', wake)
+        }
+      }, [provider, load])
 
       React.useEffect(() => {
         if (!open) return undefined
@@ -1176,7 +1274,9 @@ window.__ModuleLoader__.load({
               'aria-live': 'polite',
             }, busy
               ? '正在读取…'
-              : snapshot?.asOf ? `更新于 ${when(new Date(snapshot.asOf), true) ?? '—'}` : ''),
+              : typeof reading?.queriedAt === 'number'
+                ? `更新于 ${when(new Date(reading.queriedAt), true) ?? '—'}`
+                : snapshot?.asOf ? `更新于 ${when(new Date(snapshot.asOf), true) ?? '—'}` : ''),
           ]),
         ]) : null,
       ])
@@ -1259,7 +1359,9 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [message, setMessage] = React.useState(null)
       const requestId = React.useRef(0)
+      const seenEpoch = React.useRef(null)
       const manualRefresh = React.useRef(false)
+      const loginStateRef = React.useRef(null)
 
       const refresh = React.useCallback(async (force = false) => {
         if (manualRefresh.current) return
@@ -1271,15 +1373,25 @@ window.__ModuleLoader__.load({
         try {
           const result = await call(snapshotPath(force, refreshSeconds))
           if (!result.ok || !result.body?.reading) throw new Error(`无法读取额度（HTTP ${result.status}）。`)
+          const body = result.body
           if (id === requestId.current) {
-            setSnapshot(result.body)
-            setRefreshError(null)
-            // Cache only a real reading: a failure must not overwrite the last
-            // good numbers the next open would show.
-            if (result.body.reading.status === 'ok') writeCachedSnapshot(result.body)
+            if (!(typeof body.epoch === 'number' && seenEpoch.current !== null && body.epoch < seenEpoch.current)) {
+              if (typeof body.epoch === 'number') seenEpoch.current = body.epoch
+              const previous = readCachedSnapshot()
+              if (previous !== null && typeof body.credentialTag === 'string'
+                && previous.credentialTag !== body.credentialTag) clearCachedSnapshot()
+              setSnapshot(body)
+              setRefreshError(null)
+              // Cache only a real reading: a failure must not overwrite the last
+              // good numbers the next open would show.
+              if (body.reading.status === 'ok') writeCachedSnapshot(body)
+            }
           }
         } catch (error) {
-          if (id === requestId.current) setRefreshError(error instanceof TypeError ? '无法连接 DSH。' : '暂时无法读取额度。')
+          if (id === requestId.current) {
+            setRefreshError(error instanceof TypeError ? '无法连接 DSH。'
+              : error instanceof Error && error.message !== '' ? error.message : '暂时无法读取额度。')
+          }
         } finally {
           if (force) {
             manualRefresh.current = false
@@ -1292,6 +1404,25 @@ window.__ModuleLoader__.load({
       const running = login.state === 'starting' || login.state === 'pending'
       React.useEffect(() => pollSnapshot(refresh, running ? LOGIN_POLL_MS : Number(refreshSeconds) * 1000),
         [refresh, running, refreshSeconds])
+
+      React.useEffect(() => subscribeCredentialChange((message) => {
+        // This tab's own action already refreshes in place; only signals from
+        // another tab clear what is shown here.
+        if (message?.origin === TAB_ID) return
+        seenEpoch.current = null
+        requestId.current += 1
+        setSnapshot(null)
+        void refresh()
+      }), [refresh])
+
+      // A sign-in that just completed changed the credential pair on the host;
+      // tell the pill and other tabs to drop the old account immediately.
+      React.useEffect(() => {
+        const state = snapshot?.login?.state ?? null
+        const was = loginStateRef.current
+        if (state === 'success' && (was === 'starting' || was === 'pending')) publishCredentialChange('login')
+        loginStateRef.current = state
+      }, [snapshot?.login?.state])
 
       async function signIn() {
         setBusy(true)
@@ -1339,6 +1470,7 @@ window.__ModuleLoader__.load({
           if (result.ok && result.body?.ok) {
             setDraft('')
             setMessage({ kind: 'ok', text: 'Cookie 已保存并通过验证。' })
+            publishCredentialChange('bind')
             await refresh()
           } else {
             setMessage({ kind: 'bad', text: result.body?.message ?? `无法保存 Cookie（HTTP ${result.status}）。` })
@@ -1355,8 +1487,12 @@ window.__ModuleLoader__.load({
         setMessage(null)
         try {
           const result = await call(PATHS.logout, { method: 'POST' })
-          if (!result.ok || !result.body?.ok) throw new Error()
+          if (!result.ok || !result.body?.ok) {
+            setMessage({ kind: 'bad', text: result.body?.message ?? `无法清除本机浏览器会话（HTTP ${result.status}）。` })
+            return
+          }
           setMessage({ kind: 'ok', text: '已清除本机浏览器会话。' })
+          publishCredentialChange('logout')
           await refresh()
         } catch {
           setMessage({ kind: 'bad', text: '无法清除本机浏览器会话。' })

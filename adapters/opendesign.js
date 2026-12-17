@@ -17,6 +17,7 @@
  */
 
 import { call, echo, trailEntry } from '../lib/http.js'
+import { cookieTail } from '../lib/credentials.js'
 
 export const PROVIDER = 'opendesign'
 export const LABEL = 'OpenDesign'
@@ -196,7 +197,8 @@ export function pickWorkspace(body) {
 export function keyIdentity(controlKey) {
   const value = typeof controlKey === 'string' ? controlKey.trim() : ''
   if (value === '') return null
-  return { label: 'controlKey', tail: value.slice(-4), vipLevel: null }
+  // A very short value would be exposed in full by taking its last four chars.
+  return { label: 'controlKey', tail: value.length > 4 ? value.slice(-4) : '', vipLevel: null }
 }
 
 /** Response headers a browser session needs to look like the console's own request. */
@@ -679,32 +681,32 @@ export async function read(deps) {
   const chosen = withWindows ?? candidates[0]
   const identity = chosen.channel === 'control'
     ? keyIdentity(controlKey)
-    : { label: '浏览器会话', tail: cookie.slice(-4), vipLevel: null }
+    : { label: '浏览器会话', tail: cookieTail(cookie), vipLevel: null }
 
-  // The usage page is a browser-session view: the same cookie that renders it is
-  // the only credential that may read it, so this read is attempted only when a
-  // session is present and only after the plan snapshot succeeded.
-  //
-  // The workspace must come from the *cookie* channel. The controlKey and the
-  // browser session can belong to different accounts — on this machine they do —
-  // and reading one account's records with another account's workspace id simply
-  // returns zero rows, which would look like "no usage today".
-  let usage = chosen.usage ?? null
+  // Everything below belongs to the channel that won above. The cookie and the
+  // controlKey can belong to different accounts, so borrowing one field from the
+  // other channel would describe two accounts as one.
+  const chosenIsCookie = chosen.channel === 'cookie'
+  let usage = null
   let usageError = null
+  // The control channel only exposes a money summary, not token records. Keeping
+  // that summary out of `usage` stops the token UI from reading a number as a
+  // `{input, output}` object and reporting "0 tokens".
+  const summaryUsage = chosenIsCookie ? null : (chosen.usage ?? null)
   let billing = chosen.billing ?? null
-  const cookieWorkspace = cookieOutcome?.workspaceId ?? deps?.workspaceId ?? null
+  const cookieWorkspace = cookieOutcome?.workspaceId ?? null
   const summaryUrl = `${API}/api/v1/billing/summary`
   const [usageRead, cookieSummary] = await Promise.all([
-    cookie !== '' && cookieWorkspace !== null
+    chosenIsCookie && cookie !== '' && cookieWorkspace !== null
       ? readUsageRecords({ cookie, workspaceId: cookieWorkspace, timeoutMs, maxPages: 2 })
       : null,
-    chosen.channel === 'cookie' && billing?.periodEnd == null
+    chosenIsCookie && billing?.periodEnd == null
       ? call({ url: summaryUrl, headers: consoleHeaders(cookie), timeoutMs })
       : null,
   ])
   if (usageRead !== null) {
     trail.push(...usageRead.trail)
-    if (usageRead.usage !== null) usage = usageRead.usage
+    usage = usageRead.usage
     if (usageRead.failure !== null) {
       usageError = usageRead.failure.kind === 'rate-limited'
         ? '用量记录读得太频繁，OpenDesign 限流了。稍后再刷新。'
@@ -717,6 +719,10 @@ export async function read(deps) {
     trail.push(trailEntry({ channel: 'cookie', url: summaryUrl, result: cookieSummary }))
     if (cookieSummary.ok) billing = parseSummaryBilling(cookieSummary.body) ?? billing
   }
+
+  const workspaceId = chosenIsCookie
+    ? (cookieOutcome?.workspaceId ?? null)
+    : (controlOutcome?.workspace?.id ?? null)
 
   return {
     provider: PROVIDER,
@@ -735,13 +741,14 @@ export async function read(deps) {
       : null,
     windows: chosen.windows,
     usage,
+    summaryUsage,
     billing,
     tier: chosen.tier ?? null,
     creditsPerUsd: chosen.creditsPerUsd ?? null,
     periodEnd: billing?.periodEnd ?? chosen.periodEnd ?? null,
     channel: chosen.channel,
     endpoint: chosen.endpoint,
-    workspaceId: controlOutcome?.workspace?.id ?? cookieOutcome?.workspaceId ?? deps?.workspaceId ?? null,
+    workspaceId,
     trail,
     usageError,
     message: chosen.windows.length === 0

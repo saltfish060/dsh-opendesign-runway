@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { KEYS, LEGACY_KEYS, readRecord, openDesignCookie, writeRecord, clearRecord } from '../lib/credentials.js'
+import { KEYS, LEGACY_KEYS, readRecord, openDesignCookie, writeRecord, clearRecord, revokeCookie } from '../lib/credentials.js'
 
 /** A credential service double backed by a Map. */
 function fakeCredentials(initial = {}) {
@@ -81,4 +81,39 @@ test('write then read round-trips, and clear removes it', async () => {
 test('clearing a record that was never there is not an error', async () => {
   const credentials = fakeCredentials()
   await assert.doesNotReject(() => clearRecord(credentials, 'missing/key'))
+})
+
+test('a legacy cookie is copied into this plugin key on first read', async () => {
+  const credentials = fakeCredentials({ [LEGACY_KEYS['quota-lens-session']]: { cookie: 'c=3' } })
+  assert.equal(await openDesignCookie(credentials), 'c=3')
+  const own = credentials.records.get(KEYS['opendesign-session'])
+  assert.equal(own.cookie, 'c=3')
+  assert.equal(own.migratedFrom.name, 'quota-lens-session')
+  // The legacy record itself is left for whichever plugin wrote it.
+  assert.equal(credentials.records.get(LEGACY_KEYS['quota-lens-session']).cookie, 'c=3')
+})
+
+test('signing out leaves a marker that blocks every legacy cookie', async () => {
+  const credentials = fakeCredentials({
+    [KEYS['opendesign-session']]: { cookie: 'own=1' },
+    [LEGACY_KEYS['opendesign-session']]: { cookie: 'legacy=2' },
+    [LEGACY_KEYS['quota-lens-session']]: { cookie: 'c=3' },
+  })
+  await revokeCookie(credentials)
+  assert.equal(await openDesignCookie(credentials), null)
+  // Signing back in replaces the marker with a working cookie.
+  await writeRecord(credentials, KEYS['opendesign-session'], { cookie: 'fresh=4' })
+  assert.equal(await openDesignCookie(credentials), 'fresh=4')
+})
+
+test('an own record without a cookie does not fall back to a legacy cookie', async () => {
+  const credentials = fakeCredentials({
+    [KEYS['opendesign-session']]: { savedAt: 1 },
+    [LEGACY_KEYS['opendesign-session']]: { cookie: 'legacy=2' },
+  })
+  assert.equal(await openDesignCookie(credentials), null)
+})
+
+test('revoking without a credential service is an error, not a silent sign-out', async () => {
+  await assert.rejects(() => revokeCookie(undefined), /凭据服务/)
 })
