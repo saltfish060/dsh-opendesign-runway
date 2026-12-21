@@ -27,6 +27,82 @@ export const API = 'https://amr-api.open-design.ai'
 /** Console origin a browser session cookie belongs to. */
 export const CONSOLE = 'https://open-design.ai'
 
+/** Validate an optional HTTPS API base URL, falling back to the production host. */
+function normalizeApiBase(value) {
+  if (typeof value !== 'string' || value.trim() === '') return API
+  try {
+    const parsed = new URL(value.trim())
+    if (parsed.protocol !== 'https:') return API
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
+  } catch {
+    return API
+  }
+}
+
+/** True for non-null plain JSON objects (not arrays). */
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Detect an error envelope returned with HTTP 200. */
+function hasErrorPayload(body) {
+  if (!isObject(body)) return true
+  if (body.ok === false) return true
+  if (body.error !== undefined && body.error !== null && body.error !== false && body.error !== '') return true
+  return false
+}
+
+/** Whether a 200 coding-plan-usage body actually matches a plan payload. */
+export function isValidCodingPlanBody(body) {
+  if (hasErrorPayload(body)) return false
+  const plan = isObject(body.codingPlan) ? body.codingPlan : body
+  return Array.isArray(plan.windows) || typeof plan.eligible === 'boolean' || typeof plan.tier === 'string'
+}
+
+/** Whether a 200 billing/preflight body actually matches a preflight payload. */
+export function isValidPreflightBody(body) {
+  if (hasErrorPayload(body)) return false
+  if (num(body.balanceUsd) !== null) return true
+  if (isObject(body.codingPlan)) {
+    const plan = body.codingPlan
+    return Array.isArray(plan.windows) || typeof plan.eligible === 'boolean' || typeof plan.tier === 'string'
+  }
+  return false
+}
+
+/** Format an epoch millisecond timestamp as local YYYY-MM-DD. */
+export function localDateKey(ms) {
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return ''
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/**
+ * Extract a short, masked account label from `/api/auth/get-session`.
+ *
+ * Keeps enough of an email or display name to tell two accounts apart without
+ * exposing a full address in tooltips or logs.
+ */
+export function maskAccountName(session) {
+  const user = isObject(session?.user) ? session.user : null
+  if (user === null) return null
+  const email = typeof user.email === 'string' ? user.email.trim() : ''
+  if (email.includes('@')) {
+    const [local, domain] = email.split('@')
+    if (local !== '' && domain !== '') {
+      const prefix = local.length <= 2 ? local[0] : local.slice(0, 2)
+      return `${prefix}***@${domain}`
+    }
+  }
+  const name = typeof user.name === 'string' ? user.name.trim()
+    : (typeof user.username === 'string' ? user.username.trim() : '')
+  if (name !== '') return name.length > 24 ? `${name.slice(0, 24)}…` : name
+  return null
+}
+
 /** A number from a number or numeric string, else null. */
 function num(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value
@@ -274,35 +350,55 @@ export async function verifySession(cookie, timeoutMs = 12000) {
 }
 
 /** Read through the controlKey channel. */
-async function readControl(controlKey, timeoutMs) {
+async function readControl(controlKey, timeoutMs, apiBase = API) {
   const trail = []
   const headers = { authorization: `Bearer ${controlKey}` }
 
-  const list = await call({ url: `${API}/api/v1/workspaces`, headers, timeoutMs })
-  trail.push(trailEntry({ channel: 'control', url: `${API}/api/v1/workspaces`, result: list }))
-  if (!list.ok) return { trail, list, workspace: null }
+  const list = await call({ url: `${apiBase}/api/v1/workspaces`, headers, timeoutMs })
+  trail.push(trailEntry({ channel: 'control', url: `${apiBase}/api/v1/workspaces`, result: list }))
+  if (!list.ok) return { trail, list, workspace: null, failure: list }
 
   const workspace = pickWorkspace(list.body)
-  if (workspace === null) return { trail, list, workspace: null }
+  if (workspace === null) {
+    return {
+      trail,
+      list,
+      workspace: null,
+      failure: { kind: 'parse-failed', status: list.status, retryAfterMs: null },
+    }
+  }
 
-  const preflight = await call({
-    url: `${API}/api/v1/workspaces/${encodeURIComponent(workspace.id)}/billing/preflight`,
-    headers,
-    timeoutMs,
-  })
-  trail.push(trailEntry({ channel: 'control', url: `${API}/api/v1/workspaces/${workspace.id}/billing/preflight`, result: preflight }))
-  if (!preflight.ok) return { trail, list, workspace, preflight }
+  const preflightUrl = `${apiBase}/api/v1/workspaces/${encodeURIComponent(workspace.id)}/billing/preflight`
+  const preflight = await call({ url: preflightUrl, headers, timeoutMs })
+  const preflightValid = preflight.ok && isValidPreflightBody(preflight.body)
+  trail.push(trailEntry({
+    channel: 'control',
+    url: `${apiBase}/api/v1/workspaces/${workspace.id}/billing/preflight`,
+    result: preflight,
+    note: preflight.ok && !preflightValid ? 'parse-failed: malformed preflight' : undefined,
+  }))
+  if (!preflight.ok) return { trail, list, workspace, preflight, failure: preflight }
+  if (!preflightValid) {
+    return {
+      trail,
+      list,
+      workspace,
+      preflight,
+      failure: { kind: 'parse-failed', status: preflight.status, retryAfterMs: null },
+    }
+  }
 
-  const summary = await call({ url: `${API}/api/v1/billing/summary`, headers, timeoutMs })
-  trail.push(trailEntry({ channel: 'control', url: `${API}/api/v1/billing/summary`, result: summary }))
+  const summary = await call({ url: `${apiBase}/api/v1/billing/summary`, headers, timeoutMs })
+  trail.push(trailEntry({ channel: 'control', url: `${apiBase}/api/v1/billing/summary`, result: summary }))
 
-  const body = preflight.body !== null && typeof preflight.body === 'object' ? preflight.body : {}
+  const body = preflight.body
   const plan = parseCodingPlan(body.codingPlan)
   const amount = num(body.balanceUsd)
   return {
     trail,
     list,
     workspace,
+    failure: null,
     reading: {
       amount,
       windows: plan.windows,
@@ -319,34 +415,44 @@ async function readControl(controlKey, timeoutMs) {
 }
 
 /** Read through the browser-session channel. */
-async function readCookie(cookie, timeoutMs, knownWorkspaceId = null) {
+async function readCookie(cookie, timeoutMs, knownWorkspaceId = null, apiBase = API) {
   const trail = []
   const headers = consoleHeaders(cookie)
 
   let workspaceId = knownWorkspaceId
   if (workspaceId === null) {
-    const list = await call({ url: `${API}/api/v1/workspaces`, headers, timeoutMs })
-    trail.push(trailEntry({ channel: 'cookie', url: `${API}/api/v1/workspaces`, result: list }))
-    if (!list.ok) return { trail, list, reading: null }
+    const list = await call({ url: `${apiBase}/api/v1/workspaces`, headers, timeoutMs })
+    trail.push(trailEntry({ channel: 'cookie', url: `${apiBase}/api/v1/workspaces`, result: list }))
+    if (!list.ok) return { trail, list, reading: null, failure: list }
     const workspace = pickWorkspace(list.body)
-    if (workspace === null) return { trail, list, reading: null }
+    if (workspace === null) {
+      return {
+        trail,
+        list,
+        reading: null,
+        failure: { kind: 'parse-failed', status: list.status, retryAfterMs: null },
+      }
+    }
     workspaceId = workspace.id
   }
 
-  const base = `${API}/api/v1/workspaces/${encodeURIComponent(workspaceId)}`
-  const usage = await call({ url: `${base}/billing/coding-plan-usage`, headers, timeoutMs })
-  trail.push(trailEntry({ channel: 'cookie', url: `${base}/billing/coding-plan-usage`, result: usage }))
-
-  // The wallet is a separate read from the plan. A Design Plan account still has
-  // money in it, and that money is what pays once the plan windows run dry — so
-  // when there are windows, the balance is exactly the number a reader will want
-  // next, and when there are none it is the only number there is.
-  //
-  // `coding-plan-usage` does not carry it, so this is its own request. A failure
-  // here is not a failure of the reading: the plan figures are still valid.
-  const wallet = await call({ url: `${base}/wallet/balance`, headers, timeoutMs })
+  const base = `${apiBase}/api/v1/workspaces/${encodeURIComponent(workspaceId)}`
+  // Plan usage and wallet balance are independent reads on the same workspace;
+  // issuing them in parallel cuts one full round-trip from every refresh.
+  const [usage, wallet] = await Promise.all([
+    call({ url: `${base}/billing/coding-plan-usage`, headers, timeoutMs }),
+    call({ url: `${base}/wallet/balance`, headers, timeoutMs }),
+  ])
+  const usageValid = usage.ok && isValidCodingPlanBody(usage.body)
+  trail.push(trailEntry({
+    channel: 'cookie',
+    url: `${base}/billing/coding-plan-usage`,
+    result: usage,
+    note: usage.ok && !usageValid ? 'parse-failed: malformed coding-plan-usage' : undefined,
+  }))
   trail.push(trailEntry({ channel: 'cookie', url: `${base}/wallet/balance`, result: wallet }))
-  const walletView = wallet.ok && wallet.body !== null && typeof wallet.body === 'object'
+
+  const walletView = wallet.ok && isObject(wallet.body) && !hasErrorPayload(wallet.body)
     ? {
       amount: num(wallet.body.balanceUsd),
       expiresAt: typeof wallet.body.expiresAt === 'string' && wallet.body.expiresAt !== ''
@@ -355,14 +461,13 @@ async function readCookie(cookie, timeoutMs, knownWorkspaceId = null) {
     }
     : null
 
-  if (usage.ok) {
-    const plan = parseCodingPlan(usage.body !== null && typeof usage.body === 'object'
-      ? (usage.body.codingPlan ?? usage.body)
-      : {})
+  if (usageValid) {
+    const plan = parseCodingPlan(isObject(usage.body.codingPlan) ? usage.body.codingPlan : usage.body)
     const amount = walletView?.amount ?? num(usage.body?.balanceUsd)
     return {
       trail,
       workspaceId,
+      failure: null,
       reading: {
         amount,
         walletExpiresAt: walletView?.expiresAt ?? null,
@@ -375,16 +480,37 @@ async function readCookie(cookie, timeoutMs, knownWorkspaceId = null) {
     }
   }
 
+  // Only fall back to preflight when coding-plan-usage was refused or missing;
+  // if the session is unauthorized or rate-limited or unreachable, avoid extra noise.
+  if (usage.kind === 'unauthorized' || usage.kind === 'rate-limited' || usage.kind === 'network-error') {
+    return { trail, workspaceId, reading: null, failure: usage }
+  }
+
   // The documented cookie route can refuse a valid session; the preflight route
   // is the one the controlKey path uses, so it is the honest fallback.
   const preflight = await call({ url: `${base}/billing/preflight`, headers, timeoutMs })
-  trail.push(trailEntry({ channel: 'cookie', url: `${base}/billing/preflight`, result: preflight }))
-  if (!preflight.ok) return { trail, workspaceId, reading: null }
-  const body = preflight.body !== null && typeof preflight.body === 'object' ? preflight.body : {}
+  const preflightValid = preflight.ok && isValidPreflightBody(preflight.body)
+  trail.push(trailEntry({
+    channel: 'cookie',
+    url: `${base}/billing/preflight`,
+    result: preflight,
+    note: preflight.ok && !preflightValid ? 'parse-failed: malformed preflight' : undefined,
+  }))
+  if (!preflight.ok) return { trail, workspaceId, reading: null, failure: preflight }
+  if (!preflightValid) {
+    return {
+      trail,
+      workspaceId,
+      reading: null,
+      failure: { kind: 'parse-failed', status: preflight.status, retryAfterMs: null },
+    }
+  }
+  const body = preflight.body
   const plan = parseCodingPlan(body.codingPlan)
   return {
     trail,
     workspaceId,
+    failure: null,
     reading: {
       amount: walletView?.amount ?? num(body.balanceUsd),
       walletExpiresAt: walletView?.expiresAt ?? null,
@@ -534,10 +660,13 @@ export function summarizeUsage(records) {
  */
 export async function readUsageRecords(input, request = call) {
   const trail = []
-  const day = typeof input.day === 'string' && input.day !== '' ? input.day : new Date().toISOString().slice(0, 10)
+  const explicitDay = typeof input.day === 'string' && input.day !== '' ? input.day : null
+  const useLocal = input.timeZone === 'local' || (input.timeZone !== 'utc' && explicitDay === null)
+  const day = explicitDay ?? (useLocal ? localDateKey(Date.now()) : new Date().toISOString().slice(0, 10))
   const maxPages = Number.isFinite(input.maxPages) ? input.maxPages : 2
   const headers = consoleHeaders(input.cookie)
-  const base = `${API}/api/v1/workspaces/${encodeURIComponent(input.workspaceId)}/billing/usage`
+  const apiBase = normalizeApiBase(input.apiUrl)
+  const base = `${apiBase}/api/v1/workspaces/${encodeURIComponent(input.workspaceId)}/billing/usage`
 
   const records = []
   const latest = []
@@ -562,7 +691,8 @@ export async function readUsageRecords(input, request = call) {
       const record = parseUsageRecord(entry)
       if (record === null) continue
       if (latest.length < RECENT_CALLS_LIMIT) latest.push(record)
-      const recordDay = record.at.slice(0, 10)
+      const parsedAt = useLocal ? Date.parse(record.at) : NaN
+      const recordDay = useLocal && Number.isFinite(parsedAt) ? localDateKey(parsedAt) : record.at.slice(0, 10)
       if (recordDay === day) records.push(record)
       if (recordDay < day) reachedEarlierDay = true
     }
@@ -578,12 +708,70 @@ export async function readUsageRecords(input, request = call) {
   const summary = summarizeUsage(records)
   const usage = failure !== null && latest.length === 0 ? null : {
     day,
+    dayMode: useLocal ? 'local' : 'utc',
     truncated,
     records: records.length,
     ...summary,
     recent: recentCalls(latest),
   }
   return { usage, failure, trail }
+}
+
+/** Classify channel failures when no channel produced a usable reading. */
+function classifyFailures({ failures, cookiePresent, controlKeyPresent, source }) {
+  if (failures.length === 0) {
+    return {
+      status: 'no-credential',
+      retryAfterMs: null,
+      message: source === 'cookie'
+        ? '未保存浏览器会话。登录后再查看额度。'
+        : source === 'control'
+          ? '没有可用的本机 controlKey。'
+          : '没有可用的 OpenDesign 凭据。登录后或配置 controlKey 再看。',
+    }
+  }
+  const hasKind = (kind) => failures.find((item) => item?.kind === kind) ?? null
+  const unauth = hasKind('unauthorized')
+  if (unauth !== null) {
+    const cookieExpiredWithControl = source === 'auto' && cookiePresent && controlKeyPresent
+    return {
+      status: 'unauthorized',
+      retryAfterMs: null,
+      message: cookieExpiredWithControl
+        ? '浏览器会话已失效，请重新登录；如需仅使用本机 controlKey，请在设置中切换数据源或清除会话。'
+        : 'OpenDesign 拒绝了当前凭据（HTTP 401/403）。重新登录或换一把 controlKey。',
+    }
+  }
+  const limited = hasKind('rate-limited')
+  if (limited !== null) {
+    return {
+      status: 'rate-limited',
+      retryAfterMs: limited.retryAfterMs ?? null,
+      message: 'OpenDesign 接口限流（HTTP 429），稍后再试。',
+    }
+  }
+  const network = hasKind('network-error')
+  if (network !== null) {
+    return {
+      status: 'network-error',
+      retryAfterMs: null,
+      message: '连不上 OpenDesign 控制面，请检查网络或代理后重试。',
+    }
+  }
+  const parsed = hasKind('parse-failed')
+  if (parsed !== null) {
+    return {
+      status: 'parse-failed',
+      retryAfterMs: null,
+      message: 'OpenDesign 返回了无法识别的响应格式，请稍后再试。',
+    }
+  }
+  const httpErr = hasKind('http-error') ?? failures[0]
+  return {
+    status: 'http-error',
+    retryAfterMs: null,
+    message: `OpenDesign 接口返回异常（HTTP ${httpErr?.status ?? '—'}），请稍后再试。`,
+  }
 }
 
 /**
@@ -594,6 +782,7 @@ export async function readUsageRecords(input, request = call) {
  * @param {string | null} [deps.controlKey]
  * @param {string | null} [deps.cookie]
  * @param {string | null} [deps.workspaceId]
+ * @param {string | null} [deps.apiUrl]
  * @param {number} [deps.timeoutMs]
  * @returns {Promise<object>} a Reading
  */
@@ -602,11 +791,13 @@ export async function read(deps) {
   const controlKey = typeof deps?.controlKey === 'string' ? deps.controlKey.trim() : ''
   const cookie = typeof deps?.cookie === 'string' ? deps.cookie.trim() : ''
   const timeoutMs = Number.isFinite(deps?.timeoutMs) ? deps.timeoutMs : 12000
+  const apiBase = normalizeApiBase(deps?.apiUrl)
   const queriedAt = Date.now()
 
   const wantCookie = source === 'cookie' || source === 'auto'
   const wantControl = source === 'control' || source === 'auto'
   const trail = []
+  const failures = []
 
   if (!wantCookie && !wantControl) {
     return {
@@ -623,15 +814,32 @@ export async function read(deps) {
   }
 
   let cookieOutcome = null
+  let cookieAccount = null
+  let cookieFailed = false
   if (wantCookie) {
     if (cookie === '') {
       trail.push({ channel: 'cookie', url: null, httpStatus: null, ms: 0, result: 'skipped: 没有浏览器登录态' })
     } else {
       const probe = await verifySession(cookie, timeoutMs)
-      trail.push(trailEntry({ channel: 'cookie', url: `${API}/api/auth/get-session`, result: probe.result, note: probe.ok ? 'session ok' : 'session missing' }))
+      const sessionNote = probe.ok
+        ? 'session ok'
+        : (probe.result.kind === 'ok' ? 'session expired' : probe.result.kind)
+      trail.push(trailEntry({ channel: 'cookie', url: `${API}/api/auth/get-session`, result: probe.result, note: sessionNote }))
       if (probe.ok) {
+        cookieAccount = maskAccountName(probe.session)
         cookieOutcome = await readCookie(cookie, timeoutMs, deps?.workspaceId ?? null)
         trail.push(...cookieOutcome.trail)
+        if (cookieOutcome.reading === null) {
+          cookieFailed = true
+          if (cookieOutcome.failure !== null) failures.push(cookieOutcome.failure)
+        }
+      } else {
+        cookieFailed = true
+        // HTTP 200 with null/empty session means the server explicitly cleared
+        // or expired the browser session, not that no credential was configured.
+        failures.push(probe.result.kind === 'ok'
+          ? { kind: 'unauthorized', status: 401, retryAfterMs: null }
+          : probe.result)
       }
     }
   }
@@ -640,9 +848,21 @@ export async function read(deps) {
   if (wantControl) {
     if (controlKey === '') {
       trail.push({ channel: 'control', url: null, httpStatus: null, ms: 0, result: 'skipped: 没有 controlKey' })
+    } else if (source === 'auto' && cookieOutcome?.reading !== null && cookieOutcome?.reading !== undefined
+      && cookieOutcome.reading.windows.length > 0) {
+      // Cookie already returned plan windows and wins over control; skip the
+      // extra 3 control-plane round-trips instead of discarding their result.
+      trail.push({ channel: 'control', url: null, httpStatus: null, ms: 0, result: 'skipped: 浏览器会话已返回套餐窗口' })
+    } else if (source === 'auto' && cookie !== '' && cookieFailed) {
+      // Never silently switch to a potentially different controlKey account when
+      // the user's configured browser session expired or failed to reach the API.
+      trail.push({ channel: 'control', url: null, httpStatus: null, ms: 0, result: 'skipped: 浏览器会话读取失败，不自动切换凭据' })
     } else {
-      controlOutcome = await readControl(controlKey, timeoutMs)
+      controlOutcome = await readControl(controlKey, timeoutMs, apiBase)
       trail.push(...controlOutcome.trail)
+      if (!controlOutcome.reading && controlOutcome.failure !== null) {
+        failures.push(controlOutcome.failure)
+      }
     }
   }
 
@@ -657,22 +877,25 @@ export async function read(deps) {
   ].filter(Boolean)
 
   if (candidates.length === 0) {
-    const unauthorized = trail.some((entry) => entry.httpStatus === 401 || entry.httpStatus === 403)
-    const network = trail.every((entry) => entry.result === 'network-error')
-    const identity = controlKey === '' ? null : keyIdentity(controlKey)
+    const verdict = classifyFailures({
+      failures,
+      cookiePresent: cookie !== '',
+      controlKeyPresent: controlKey !== '',
+      source,
+    })
+    const identity = wantCookie && cookie !== ''
+      ? { label: '浏览器会话', tail: cookieTail(cookie), account: cookieAccount, vipLevel: null }
+      : (controlKey === '' ? null : keyIdentity(controlKey))
     return {
       provider: PROVIDER,
-      status: unauthorized ? 'unauthorized' : network ? 'network-error' : 'no-credential',
+      status: verdict.status,
+      retryAfterMs: verdict.retryAfterMs,
       identity,
       money: null,
       windows: [],
       usage: null,
       trail,
-      message: unauthorized
-        ? 'OpenDesign 拒绝了当前凭据（HTTP 401/403）。重新登录或换一把 controlKey。'
-        : network
-          ? '连不上 OpenDesign 控制面。'
-          : '没有可用的 OpenDesign 凭据。登录后或填入 controlKey 再看。',
+      message: verdict.message,
       queriedAt,
     }
   }
@@ -681,7 +904,7 @@ export async function read(deps) {
   const chosen = withWindows ?? candidates[0]
   const identity = chosen.channel === 'control'
     ? keyIdentity(controlKey)
-    : { label: '浏览器会话', tail: cookieTail(cookie), vipLevel: null }
+    : { label: '浏览器会话', tail: cookieTail(cookie), account: cookieAccount, vipLevel: null }
 
   // Everything below belongs to the channel that won above. The cookie and the
   // controlKey can belong to different accounts, so borrowing one field from the
@@ -762,7 +985,10 @@ export async function read(deps) {
 export function sourceLine(reading) {
   if (!reading || reading.status !== 'ok') return null
   const identity = reading.identity
-  const who = identity === null ? '未知凭据' : `${identity.label}${identity.tail ? ` · ${identity.tail}` : ''}`
+  const account = identity?.account ? ` · ${identity.account}` : ''
+  const who = identity === null
+    ? '未知凭据'
+    : `${identity.label}${account}${identity.tail ? ` · ${identity.tail}` : ''}`
   const where = reading.channel ? ` · ${reading.channel}/${reading.endpoint}` : ''
   return `${LABEL} · ${who}${where}`
 }

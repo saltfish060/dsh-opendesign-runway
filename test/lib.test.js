@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import https from 'node:https'
+import { syncBuiltinESMExports } from 'node:module'
 import test from 'node:test'
 
 import { createStore } from '../lib/store.js'
-import { call, describeError, echo } from '../lib/http.js'
-import { controlKeyFromDisk, amrConfigPath, maskCookie } from '../lib/credentials.js'
+import { call, describeError, echo, parseRetryAfter } from '../lib/http.js'
+import { controlKeyFromDisk, amrConfigPath, maskCookie, sanitizeCookieInput } from '../lib/credentials.js'
 
 test('call() classifies a transport failure without throwing', async () => {
   const result = await call({ url: 'https://example.invalid/api', timeoutMs: 200 })
@@ -156,4 +159,104 @@ test('maskCookie exposes only the tail', () => {
   assert.deepEqual(maskCookie('session=abcdefgh7890'), { set: true, tail: '7890' })
   // A real harvested header ends with URL-encoded padding and a semicolon.
   assert.deepEqual(maskCookie('session=abcDEF%3D%3D; other=x'), { set: true, tail: 'cDEF' })
+})
+
+test('amrConfigPath expands Windows tilde paths as well as POSIX ones', () => {
+  const winTilde = amrConfigPath({ AMR_HOME: '~\\.custom-amr' })
+  assert.equal(winTilde.includes('~'), false)
+  assert.ok(winTilde.endsWith('.custom-amr\\config.json') || winTilde.endsWith('.custom-amr/config.json'))
+})
+
+test('sanitizeCookieInput strips Cookie header prefix, quotes and newlines, and rejects control chars', () => {
+  assert.equal(sanitizeCookieInput('Cookie: session=abc; theme=dark'), 'session=abc; theme=dark')
+  assert.equal(sanitizeCookieInput('  "cookie: session=xyz\r\n"  '), 'session=xyz')
+  assert.equal(sanitizeCookieInput('session=bad\x00value'), null)
+  assert.equal(sanitizeCookieInput('   '), null)
+})
+
+test('parseRetryAfter parses delta seconds and HTTP dates', () => {
+  const base = Date.UTC(2026, 11, 18, 12, 0, 0)
+  assert.equal(parseRetryAfter('45', base), 45_000)
+  assert.equal(parseRetryAfter(new Date(base + 30_000).toUTCString(), base), 30_000)
+  assert.equal(parseRetryAfter('not-a-date', base), null)
+})
+
+test('call() follows same-origin HTTPS redirects, refuses cross-origin redirects, and parses Retry-After', async (t) => {
+  const seen = []
+  const mock = t.mock.method(https, 'request', (options, callback) => {
+    seen.push(`${options.hostname}${options.path}`)
+    const req = new EventEmitter()
+    req.setTimeout = () => {}
+    req.destroy = () => {}
+    req.end = () => queueMicrotask(() => {
+      const res = new EventEmitter()
+      res.complete = true
+      if (options.path === '/redirect-same') {
+        res.statusCode = 302
+        res.headers = { location: '/final' }
+        callback(res)
+        res.emit('end')
+      } else if (options.path === '/final') {
+        res.statusCode = 200
+        res.headers = {}
+        callback(res)
+        res.emit('data', JSON.stringify({ ok: true }))
+        res.emit('end')
+      } else if (options.path === '/redirect-cross') {
+        res.statusCode = 302
+        res.headers = { location: 'https://evil.example/steal' }
+        callback(res)
+        res.emit('end')
+      } else if (options.path === '/limited') {
+        res.statusCode = 429
+        res.headers = { 'retry-after': '42' }
+        callback(res)
+        res.emit('end')
+      } else if (options.path === '/truncated') {
+        res.statusCode = 200
+        res.headers = {}
+        res.complete = false
+        callback(res)
+        res.emit('data', '{"ok":true}')
+        res.emit('end')
+      }
+    })
+    return req
+  })
+  syncBuiltinESMExports()
+  try {
+    const ok = await call({ url: 'https://amr-api.open-design.ai/redirect-same' })
+    assert.equal(ok.ok, true)
+    assert.deepEqual(ok.body, { ok: true })
+
+    const cross = await call({ url: 'https://amr-api.open-design.ai/redirect-cross' })
+    assert.equal(cross.ok, false)
+    assert.equal(cross.kind, 'http-error')
+    assert.equal(seen.some((u) => u.includes('evil.example')), false)
+
+    const limited = await call({ url: 'https://amr-api.open-design.ai/limited' })
+    assert.equal(limited.kind, 'rate-limited')
+    assert.equal(limited.retryAfterMs, 42_000)
+
+    const truncated = await call({ url: 'https://amr-api.open-design.ai/truncated' })
+    assert.equal(truncated.kind, 'network-error')
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('store: supports custom failure cooldown and resets failureCount on success', () => {
+  let clock = 1000
+  const store = createStore({ cooldownMs: 300_000, now: () => clock })
+  store.recordFailure('p', { status: 'network-error', queriedAt: clock }, { cooldownMs: 15_000 })
+  assert.equal(store.failureCount('p'), 1)
+  assert.equal(store.cooldownUntil('p'), 16_000)
+  clock = 10_000
+  assert.equal(store.mayAutoRefresh('p'), false)
+  clock = 16_000
+  assert.equal(store.mayAutoRefresh('p'), true)
+  store.recordSuccess('p', { status: 'ok', queriedAt: clock })
+  assert.equal(store.failureCount('p'), 0)
+  assert.equal(store.cooldownUntil('p'), null)
 })

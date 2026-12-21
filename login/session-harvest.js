@@ -53,8 +53,37 @@ function delay(ms) {
 }
 
 /** The first installed browser, or null. */
-export function findBrowser(exists = existsSync) {
-  return BROWSER_CANDIDATES.find((candidate) => exists(candidate)) ?? null
+export function findBrowser(exists = existsSync, env = process.env) {
+  const candidates = []
+  const override = typeof env?.OPENDESIGN_BROWSER_PATH === 'string' && env.OPENDESIGN_BROWSER_PATH.trim() !== ''
+    ? env.OPENDESIGN_BROWSER_PATH.trim()
+    : (typeof env?.CHROME_PATH === 'string' && env.CHROME_PATH.trim() !== '' ? env.CHROME_PATH.trim() : null)
+  if (override !== null) candidates.push(override)
+  candidates.push(...BROWSER_CANDIDATES)
+  const localAppData = typeof env?.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
+    ? env.LOCALAPPDATA.trim()
+    : null
+  if (localAppData !== null) {
+    candidates.push(
+      join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    )
+  }
+  if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    )
+  } else if (process.platform === 'linux') {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+    )
+  }
+  return candidates.find((candidate) => exists(candidate)) ?? null
 }
 
 /**
@@ -74,36 +103,67 @@ export function loginAvailability(input = {}) {
   return { available: true, reason: null }
 }
 
-/** Whether a request reached this host through a non-loopback address. */
+/** True when a bare host or IP refers to local loopback only. */
+function isLoopbackHost(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return false
+  const bare = raw.trim().replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase()
+  return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1' || bare === '::ffff:127.0.0.1'
+}
+
+/** Whether a request reached this host through a non-loopback address or proxy. */
 export function isRemoteAuthority(request) {
   try {
+    const forwardedHost = request?.headers?.get?.('x-forwarded-host')
+    if (typeof forwardedHost === 'string' && forwardedHost.trim() !== '') {
+      const firstHost = forwardedHost.split(',')[0].trim()
+      if (!isLoopbackHost(firstHost)) return true
+    }
+    const forwardedFor = request?.headers?.get?.('x-forwarded-for')
+    if (typeof forwardedFor === 'string' && forwardedFor.trim() !== '') {
+      const firstIp = forwardedFor.split(',')[0].trim()
+      if (!isLoopbackHost(firstIp)) return true
+    }
     const header = request?.headers?.get?.('host')
     const authority = typeof header === 'string' && header !== '' ? header : new URL(request.url).host
-    const bare = authority.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase()
-    return !['127.0.0.1', 'localhost', '::1', '0.0.0.0'].includes(bare)
+    return !isLoopbackHost(authority)
   } catch {
     return false
   }
 }
 
+/** Strict domain match: exact domain or proper subdomain, never `evilopen-design.ai`. */
+function matchesCookieDomain(domain, hint) {
+  return domain === hint || domain.endsWith(`.${hint}`)
+}
+
 /**
  * Build a Cookie header from a CDP cookie list.
  *
- * Only cookies for the console's own domains travel: the throwaway profile can
- * also hold unrelated host cookies, and sending those to the console would leak
- * them to a third party.
+ * Only non-expired cookies belonging strictly to the console's own domains
+ * travel, and duplicate cookie names resolve to the most specific host/path so
+ * stale sibling cookies cannot shadow a fresh session token.
  */
-export function cookieHeaderFrom(cookies) {
-  const pairs = []
+export function cookieHeaderFrom(cookies, nowSec = Date.now() / 1000) {
+  const chosen = new Map()
   for (const cookie of Array.isArray(cookies) ? cookies : []) {
     if (cookie === null || typeof cookie !== 'object') continue
     const domain = typeof cookie.domain === 'string' ? cookie.domain.replace(/^\./, '').toLowerCase() : ''
-    if (!COOKIE_DOMAIN_HINTS.some((hint) => domain.endsWith(hint))) continue
-    if (typeof cookie.name !== 'string' || cookie.name === '') continue
-    if (typeof cookie.value !== 'string') continue
-    pairs.push(`${cookie.name}=${cookie.value}`)
+    if (!COOKIE_DOMAIN_HINTS.some((hint) => matchesCookieDomain(domain, hint))) continue
+    if (typeof cookie.expires === 'number' && cookie.expires > 0 && cookie.expires < nowSec) continue
+    if (typeof cookie.name !== 'string' || cookie.name === '' || /[;\r\n\x00-\x1f\x7f]/.test(cookie.name)) continue
+    if (typeof cookie.value !== 'string' || /[\r\n\x00-\x1f\x7f]/.test(cookie.value)) continue
+
+    const path = typeof cookie.path === 'string' ? cookie.path : '/'
+    // Prefer API-scoped cookies, more specific hostnames, and longer paths.
+    const score = (domain === 'amr-api.open-design.ai' ? 10_000 : 0)
+      + domain.length * 10
+      + path.length
+    const prev = chosen.get(cookie.name)
+    if (prev === undefined || score >= prev.score) {
+      chosen.set(cookie.name, { pair: `${cookie.name}=${cookie.value}`, score })
+    }
   }
-  return pairs.join('; ')
+  return [...chosen.values()].map((entry) => entry.pair).join('; ')
 }
 
 /** A free loopback port, reserved and released. */
@@ -174,10 +234,11 @@ async function connectCdp(wsUrl) {
   }
 }
 
-/** The browser's first page target. */
-async function waitForPageTarget(port, deadline) {
+/** The browser's first page target, bailing immediately if aborted or exited. */
+async function waitForPageTarget(port, deadline, shouldAbort = () => false) {
   const endpoint = `http://127.0.0.1:${port}/json/list`
   while (Date.now() < deadline) {
+    if (shouldAbort()) throw new Error('登录窗口已关闭或已取消')
     try {
       const response = await fetch(endpoint, { signal: AbortSignal.timeout(2000) })
       if (response.ok) {
@@ -189,6 +250,7 @@ async function waitForPageTarget(port, deadline) {
         if (page !== undefined) return page
       }
     } catch {}
+    if (shouldAbort()) throw new Error('登录窗口已关闭或已取消')
     await delay(300)
   }
   throw new Error('浏览器没有开放调试通道')
@@ -199,15 +261,29 @@ async function waitForPageTarget(port, deadline) {
  *
  * @param {object} input
  * @param {(cookie: string) => Promise<{ ok: boolean, message?: string }>} input.verify
- * @param {(session: { cookie: string }) => Promise<void>} input.onSuccess
+ * @param {(session: { cookie: string, generation: number, isStale: () => boolean }) => Promise<void>} input.onSuccess
  * @param {{ lanBind?: boolean, remote?: boolean } | (() => { lanBind?: boolean, remote?: boolean })} [input.deployment]
- * @param {{ exists?: (path: string) => boolean, spawn?: typeof spawn, now?: () => number }} [input.io]
+ * @param {{
+ *   exists?: (path: string) => boolean,
+ *   spawn?: typeof spawn,
+ *   now?: () => number,
+ *   findFreePort?: typeof findFreePort,
+ *   waitForPageTarget?: typeof waitForPageTarget,
+ *   connectCdp?: typeof connectCdp,
+ *   harvestIntervalMs?: number,
+ * }} [input.io]
  */
 export function createLoginFlow(input) {
   const io = input.io ?? {}
   const exists = typeof io.exists === 'function' ? io.exists : existsSync
   const spawnImpl = typeof io.spawn === 'function' ? io.spawn : spawn
   const now = typeof io.now === 'function' ? io.now : Date.now
+  const findPortImpl = typeof io.findFreePort === 'function' ? io.findFreePort : findFreePort
+  const waitPageImpl = typeof io.waitForPageTarget === 'function' ? io.waitForPageTarget : waitForPageTarget
+  const connectCdpImpl = typeof io.connectCdp === 'function' ? io.connectCdp : connectCdp
+  const harvestIntervalMs = Number.isFinite(io.harvestIntervalMs) && io.harvestIntervalMs > 0
+    ? io.harvestIntervalMs
+    : HARVEST_INTERVAL_MS
   const deploymentOf = (getter) => {
     if (typeof getter === 'function') {
       try { return getter() ?? {} } catch { return {} }
@@ -227,7 +303,15 @@ export function createLoginFlow(input) {
   }
 
   function makeResources() {
-    return { child: null, cdp: null, profileDir: null, cancelled: false, generation: state.generation, teardown: null }
+    return {
+      child: null,
+      cdp: null,
+      profileDir: null,
+      cancelled: false,
+      generation: state.generation,
+      teardown: null,
+      done: null,
+    }
   }
 
   async function release(resources) {
@@ -266,7 +350,8 @@ export function createLoginFlow(input) {
 
   async function run(resources) {
     const generation = resources.generation
-    const write = (next) => (state.generation === generation ? setStatus(next) : loginStatus())
+    const stale = () => resources.cancelled || state.generation !== generation
+    const write = (next) => (stale() ? loginStatus() : setStatus(next))
 
     const browser = findBrowser(exists)
     if (browser === null) {
@@ -278,13 +363,13 @@ export function createLoginFlow(input) {
     write({ state: 'starting', message: '正在打开登录窗口…' })
     let port
     try {
-      port = await findFreePort()
+      port = await findPortImpl()
     } catch (error) {
       return write({ state: 'failed', message: describe(error) })
     }
-    if (resources.cancelled) return write({ state: 'idle', message: '已取消。' })
+    if (stale()) return loginStatus()
 
-    const profileDir = join(tmpdir(), `quota-lens-login-${randomBytes(6).toString('hex')}`)
+    const profileDir = join(tmpdir(), `opendesign-runway-login-${randomBytes(6).toString('hex')}`)
     try {
       mkdirSync(profileDir, { recursive: true })
     } catch (error) {
@@ -295,8 +380,8 @@ export function createLoginFlow(input) {
     let child
     try {
       child = spawnImpl(browser, [
+        '--remote-debugging-address=127.0.0.1',
         `--remote-debugging-port=${port}`,
-        '--remote-allow-origins=*',
         `--user-data-dir=${profileDir}`,
         '--no-first-run',
         '--no-default-browser-check',
@@ -307,25 +392,35 @@ export function createLoginFlow(input) {
     }
     resources.child = child
     let exited = false
-    child.on('exit', () => { exited = true })
+    let spawnError = null
+    child.on?.('error', (error) => {
+      spawnError = error
+      exited = true
+    })
+    child.on?.('exit', () => { exited = true })
 
     let page
     try {
-      page = await waitForPageTarget(port, now() + CDP_CONNECT_TIMEOUT_MS)
+      page = await waitPageImpl(port, now() + CDP_CONNECT_TIMEOUT_MS, () => stale() || exited)
     } catch (error) {
-      if (resources.cancelled) return write({ state: 'idle', message: '已取消。' })
+      if (stale()) return loginStatus()
+      if (spawnError !== null) {
+        return write({ state: 'failed', message: `无法启动浏览器：${describe(spawnError)}` })
+      }
       return write({
         state: 'failed',
         message: exited ? '浏览器启动后立刻退出了。它可能已经在运行，或不允许远程调试。' : describe(error),
       })
     }
-    if (resources.cancelled) return write({ state: 'idle', message: '已取消。' })
+    if (stale()) return loginStatus()
 
     try {
-      resources.cdp = await connectCdp(page.webSocketDebuggerUrl)
+      resources.cdp = await connectCdpImpl(page.webSocketDebuggerUrl)
     } catch (error) {
+      if (stale()) return loginStatus()
       return write({ state: 'failed', message: `无法连接登录窗口：${describe(error)}` })
     }
+    if (stale()) return loginStatus()
 
     const deadline = now() + LOGIN_TIMEOUT_MS
     let lastNote = ''
@@ -333,7 +428,7 @@ export function createLoginFlow(input) {
 
     write({ state: 'pending', message: '请在这个窗口里登录 OpenDesign。' })
     while (now() < deadline) {
-      if (resources.cancelled) return write({ state: 'idle', message: '已取消。' })
+      if (stale()) return loginStatus()
       if (exited) return write({ state: 'failed', message: '登录窗口被关闭了，本次登录没有完成。' })
       polls += 1
 
@@ -341,10 +436,11 @@ export function createLoginFlow(input) {
       // surface a throwaway profile can rely on.
       try {
         await resources.cdp.send('Runtime.evaluate', {
-          expression: `document.title = ${JSON.stringify(`[quota-lens] 等待登录… ${polls}`)}`,
+          expression: `document.title = ${JSON.stringify(`[OpenDesign] 等待登录… ${polls}`)}`,
           returnByValue: true,
         }, 4000)
       } catch {}
+      if (stale()) return loginStatus()
 
       let cookies = []
       try {
@@ -353,8 +449,9 @@ export function createLoginFlow(input) {
       } catch (error) {
         lastNote = describe(error)
       }
+      if (stale()) return loginStatus()
 
-      const cookie = cookieHeaderFrom(cookies)
+      const cookie = cookieHeaderFrom(cookies, now() / 1000)
       if (cookie !== '') {
         write({ state: 'pending', message: '检测到登录态，正在验证…' })
         let verdict
@@ -364,19 +461,24 @@ export function createLoginFlow(input) {
           lastNote = describe(error)
           verdict = { ok: false, message: lastNote }
         }
+        // Re-check cancellation AFTER verify resolves: a cancelled flow must
+        // never persist a cookie into the credential store.
+        if (stale()) return loginStatus()
         if (verdict?.ok === true) {
           try {
-            await input.onSuccess({ cookie })
+            await input.onSuccess({ cookie, generation, isStale: stale })
           } catch (error) {
+            if (stale()) return loginStatus()
             return write({ state: 'failed', message: `登录成功但保存失败：${describe(error)}` })
           }
+          if (stale()) return loginStatus()
           return write({ state: 'success', message: '登录完成，浏览器已自动关闭。' })
         }
         lastNote = verdict?.message ?? '接口还没有确认登录态。'
         write({ state: 'pending', message: `登录态尚未生效（${lastNote}），继续等待…` })
       }
 
-      await delay(HARVEST_INTERVAL_MS)
+      await delay(harvestIntervalMs)
     }
 
     return write({
@@ -398,11 +500,13 @@ export function createLoginFlow(input) {
       state.generation += 1
       resources.generation = state.generation
       setStatus({ state: 'starting', message: '正在准备登录窗口…' })
-      void (async () => {
+      resources.done = (async () => {
         try {
           await run(resources)
         } catch (error) {
-          if (state.generation === resources.generation) setStatus({ state: 'failed', message: describe(error) })
+          if (!resources.cancelled && state.generation === resources.generation) {
+            setStatus({ state: 'failed', message: describe(error) })
+          }
         } finally {
           await release(resources)
           if (state.flow === resources) state.flow = null
@@ -418,6 +522,9 @@ export function createLoginFlow(input) {
       state.generation += 1
       setStatus({ state: 'idle', message: '已取消，正在关闭窗口。' })
       await release(resources)
+      if (resources.done !== null) {
+        await Promise.race([resources.done, delay(2000)])
+      }
       if (state.flow === resources) state.flow = null
       return { ...state.status }
     },
@@ -428,6 +535,9 @@ export function createLoginFlow(input) {
       resources.cancelled = true
       state.generation += 1
       await release(resources)
+      if (resources.done !== null) {
+        await Promise.race([resources.done, delay(2000)])
+      }
       if (state.flow === resources) state.flow = null
     },
   }

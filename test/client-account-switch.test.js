@@ -127,7 +127,12 @@ function createMiniReact(renderers, fibers) {
         current.fiber.effects.push({ slot, fn })
       }
     },
-    useSyncExternalStore(_subscribe, get) {
+    useSyncExternalStore(subscribe, get) {
+      const { slot } = slotOf('external')
+      if (!slot.subscribed && typeof subscribe === 'function') {
+        slot.subscribed = true
+        slot.unsub = subscribe(() => schedule())
+      }
       return get()
     },
   }
@@ -221,10 +226,11 @@ function loadClient({ fetchImpl, initialStorage = {} }) {
   const fibers = new Map()
   const { React, makeRenderer } = createMiniReact(renderers, fibers)
   const components = {}
+  const docListeners = new Map()
   const document = {
     visibilityState: 'visible',
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, new Set()); docListeners.get(type).add(fn) },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn) },
     createElement() { return { setAttribute() {}, textContent: '', remove() {} } },
     head: { appendChild() {} },
   }
@@ -254,10 +260,26 @@ function loadClient({ fetchImpl, initialStorage = {} }) {
   // timers so the test process is not kept alive by a poll that will never run.
   const vmSetTimeout = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return timer }
   const vmSetInterval = (fn, ms) => { const timer = setInterval(fn, ms); timer.unref?.(); return timer }
+  const channels = []
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name
+      this.onmessage = null
+      channels.push(this)
+    }
+    postMessage(data) {
+      for (const peer of channels) {
+        if (peer !== this && peer.name === this.name) peer.onmessage?.({ data })
+      }
+    }
+    close() {}
+  }
   runInNewContext(CLIENT, {
     window,
     document,
     fetch: fetchImpl,
+    AbortController,
+    BroadcastChannel: FakeBroadcastChannel,
     console,
     setTimeout: vmSetTimeout,
     clearTimeout,
@@ -276,7 +298,7 @@ function loadClient({ fetchImpl, initialStorage = {} }) {
     renderer.renderPass()
     return renderer
   }
-  return { map, fibers, components, directories, localStorage, window, winListeners, mount }
+  return { map, fibers, components, directories, localStorage, window, document, docListeners, winListeners, channels, mount }
 }
 
 test('a cache from before credential tagging is ignored by both pages', async () => {
@@ -361,7 +383,7 @@ test('a stale-epoch reply arriving late is ignored', async () => {
   assert.equal(pill.text.includes('77%'), false)
 })
 
-test('clearing the session from the settings page clears the pill without waiting for its poll', async () => {
+test('clearing the session requires confirmation and then clears the pill without waiting for its poll', async () => {
   let current = SNAP_A
   let logoutSeen = false
   const env = loadClient({
@@ -382,11 +404,134 @@ test('clearing the session from the settings page clears the pill without waitin
   const settings = env.mount('settings.section')
   await settle(12)
   assert.equal(pill.text.includes('77%'), true)
+  // First click only arms confirmation to prevent accidental sign-out.
   await settings.click('清除浏览器会话')
+  await settle(6)
+  assert.equal(logoutSeen, false)
+  // Confirming actually signs out and refreshes the pill immediately.
+  await settings.click('确认清除')
   await settle(16)
   assert.equal(logoutSeen, true)
   assert.equal(pill.text.includes('23%'), true)
   assert.equal(pill.text.includes('77%'), false)
   const written = JSON.parse(env.localStorage.getItem('opendesign-runway.lastSnapshot'))
   assert.equal(written.credentialTag, 'tag-account-b')
+})
+
+test('transient network failure keeps the last healthy reading visible instead of wiping the pill', async () => {
+  let current = SNAP_A
+  const env = loadClient({
+    fetchImpl: (url) => {
+      if (url.startsWith('/api/opendesign-runway/snapshot')) return Promise.resolve(reply(current))
+      return Promise.resolve(reply({}, 404))
+    },
+  })
+  const pill = env.mount('conversation.input.right', { sessionId: 's1', directories: env.directories })
+  await settle(10)
+  assert.equal(pill.text.includes('77%'), true)
+  // Open the panel so we can inspect error feedback too.
+  pill.elements.find((el) => el.type === 'button' && el.props.className === 'ql-pill').props.onClick()
+  await settle(6)
+  assert.equal(pill.text.includes('剩余 20 天'), true)
+  assert.equal(pill.text.includes('days left'), false)
+
+  // Now simulate a transient network failure on the same account.
+  current = snapshotOf({
+    reading: { status: 'network-error', message: '连不上 OpenDesign 控制面。', queriedAt: Date.now(), windows: [] },
+    credentialTag: 'tag-account-a',
+    epoch: 1,
+    tail: 'AAAA',
+  })
+  for (const listener of env.winListeners.get('online') ?? []) listener()
+  await settle(10)
+  // Quota percentage remains visible while the error bar explains it is cached.
+  assert.equal(pill.text.includes('77%'), true)
+  assert.equal(pill.text.includes('当前显示上次读数'), true)
+})
+
+test('5-minute refresh interval does not falsely show 正在刷新 for a 3.5-minute reading', async () => {
+  const reading = readingOf({ pct: 64, model: 'm', wallet: 5, queriedAt: Date.now() - 3.5 * 60_000 })
+  const snap = snapshotOf({ reading, credentialTag: 'tag-account-a', epoch: 1, tail: 'AAAA' })
+  const env = loadClient({
+    initialStorage: { 'opendesign-runway.refreshSeconds': '300' },
+    fetchImpl: () => Promise.resolve(reply(snap)),
+  })
+  const pill = env.mount('conversation.input.right', { sessionId: 's1', directories: env.directories })
+  await settle(10)
+  pill.elements.find((el) => el.type === 'button' && el.props.className === 'ql-pill').props.onClick()
+  await settle(6)
+  assert.equal(pill.text.includes('正在刷新'), false)
+  assert.equal(pill.text.includes('较早读数'), false)
+})
+
+test('storage event synchronizes pill display preferences across tabs', async () => {
+  const env = loadClient({
+    fetchImpl: () => Promise.resolve(reply(SNAP_A)),
+  })
+  const pill = env.mount('conversation.input.right', { sessionId: 's1', directories: env.directories })
+  await settle(10)
+  assert.equal(pill.text.includes('77%'), true)
+  // Another tab hides both text and indicator.
+  env.localStorage.setItem('opendesign-runway.pillMode', 'none')
+  env.localStorage.setItem('opendesign-runway.indicator', 'none')
+  for (const listener of env.winListeners.get('storage') ?? []) listener({ key: 'opendesign-runway.pillMode' })
+  await settle(6)
+  assert.equal(pill.text.trim(), '')
+})
+
+test('unauthorized panel exposes a quick sign-in button directly inside the pill dialog', async () => {
+  let loginPosted = false
+  const unauthSnap = snapshotOf({
+    reading: { status: 'unauthorized', message: '浏览器会话已失效。', queriedAt: Date.now(), windows: [] },
+    credentialTag: 'tag-unauth',
+    epoch: 1,
+    tail: 'AAAA',
+  })
+  unauthSnap.availability = { available: true, reason: null }
+  const env = loadClient({
+    fetchImpl: (url, init = {}) => {
+      if (url === '/api/opendesign-runway/login' && (init.method ?? 'GET').toUpperCase() === 'POST') {
+        loginPosted = true
+        return Promise.resolve(reply({ status: { state: 'starting', message: '正在打开' }, availability: { available: true } }))
+      }
+      return Promise.resolve(reply(unauthSnap))
+    },
+  })
+  const pill = env.mount('conversation.input.right', { sessionId: 's1', directories: env.directories })
+  await settle(10)
+  pill.elements.find((el) => el.type === 'button' && el.props.className === 'ql-pill').props.onClick()
+  await settle(6)
+  assert.equal(pill.text.includes('重新登录'), true)
+  await pill.click('重新登录')
+  await settle(6)
+  assert.equal(loginPosted, true)
+})
+
+test('cross-tab credential change overrides an in-flight manual refresh in settings instead of blanking out', async () => {
+  const hungManual = Promise.withResolvers()
+  let current = SNAP_A
+  const env = loadClient({
+    fetchImpl: (url) => {
+      if (url.includes('refresh=1')) return hungManual.promise
+      return Promise.resolve(reply(current))
+    },
+  })
+  const settings = env.mount('settings.section')
+  await settle(10)
+  assert.equal(settings.text.includes('77%'), true)
+
+  // Start a slow manual refresh, then broadcast an account switch from another tab.
+  settings.click('刷新额度')
+  await settle(4)
+  current = SNAP_B
+  for (const ch of env.channels) {
+    ch.onmessage?.({ data: { kind: 'bind', origin: 'other-tab', at: Date.now() } })
+  }
+  await settle(12)
+  assert.equal(settings.text.includes('23%'), true)
+  assert.equal(settings.text.includes('77%'), false)
+  // Resolve the old hung manual refresh late; it must not regress to account A.
+  hungManual.resolve(reply(SNAP_A))
+  await settle(8)
+  assert.equal(settings.text.includes('23%'), true)
 })

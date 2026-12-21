@@ -47,6 +47,9 @@ window.__ModuleLoader__.load({
     const CALLS_PER_PAGE = 5
     const RECENT_CALLS_LIMIT = 20
     const LOGIN_POLL_MS = 1500
+    const FETCH_TIMEOUT_MS = 25_000
+    const WAKE_DEBOUNCE_MS = 2000
+    const CLOCK_TICK_MS = 30_000
     const DASHBOARD = 'https://open-design.ai/cloud/dashboard'
 
     /** One motion language: strong ease-out, 160–200ms. */
@@ -90,11 +93,12 @@ window.__ModuleLoader__.load({
 .ql-ring-fill{transition:stroke-dashoffset 620ms cubic-bezier(.22,1,.36,1)}
 
 /* The pill's mark for an aged cache: a small dot beside the ring, not a word.
-   It breathes rather than blinking, so it reads as "a read is in progress" and
-   stays calm about it. Motion on opacity only, which the compositor handles. */
+   It breathes while a read is actually in flight, and stays steady when the
+   reading is merely aged without an active request. */
 .ql-stale-mark{flex:none;width:5px;height:5px;border-radius:50%;
   background:var(--dsw-alias-state-warn-label);
   animation:ql-breathe 1.6s ease-in-out infinite}
+.ql-stale-mark.is-static{animation:none;opacity:.7}
 @keyframes ql-breathe{
   0%,100%{opacity:.35}
   50%{opacity:.95}
@@ -105,6 +109,7 @@ window.__ModuleLoader__.load({
   border:.5px solid var(--dsw-alias-border-l3);
   color:var(--dsw-alias-state-warn-label);
   animation:ql-stale-in 300ms cubic-bezier(.23,1,.32,1) both}
+.ql-stale.is-aged{color:var(--dsw-alias-label-secondary)}
 @keyframes ql-stale-in{from{opacity:0}to{opacity:1}}
 
 /* ── panel ────────────────────────────────────────────────────────────── */
@@ -227,6 +232,7 @@ window.__ModuleLoader__.load({
   font-variant-numeric:tabular-nums;white-space:nowrap}
 
 .ql-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ql-actions-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ql-btn{
   display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 10px;
   border:.5px solid var(--dsw-alias-border-l3);border-radius:8px;background:transparent;
@@ -239,6 +245,21 @@ window.__ModuleLoader__.load({
 .ql-btn:active:not(:disabled){transform:scale(.97)}
 .ql-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 .ql-btn:disabled{opacity:.45;cursor:default}
+.ql-btn.is-primary{border-color:var(--dsw-alias-brand-primary);
+  background:color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, transparent)}
+.ql-btn.is-primary:hover:not(:disabled){background:color-mix(in srgb, var(--dsw-alias-brand-primary) 25%, transparent)}
+.ql-btn.is-danger{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary);
+  background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)}
+.ql-btn.is-danger:hover:not(:disabled){background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 20%, transparent)}
+.ql-tok-block{display:grid;gap:4px}
+.ql-tok-sub{margin:0;color:var(--ql-muted);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ql-models{display:grid;gap:0;margin:0;padding:0;list-style:none}
+.ql-models li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px 10px;align-items:baseline;
+  padding:4px 0;font-size:12px;font-variant-numeric:tabular-nums}
+.ql-models li + li{border-top:1px solid var(--ql-border)}
+.ql-models-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ql-models-meta{color:var(--ql-muted);white-space:nowrap}
+.ql-confirm-group{display:inline-flex;align-items:center;gap:6px}
 
 .ql-link{color:var(--dsw-alias-label-tertiary);font-size:12px;text-decoration:underline;
   text-underline-offset:2px;border-radius:4px}
@@ -432,16 +453,35 @@ window.__ModuleLoader__.load({
       return days <= 1 ? '昨天' : `${days} 天前`
     }
 
-    /** One host route call, tolerating a non-JSON body. */
-    async function call(path, init) {
-      const response = await fetch(path, init)
-      let body = null
+    /** One host route call, with timeout protection and tolerating a non-JSON body. */
+    async function call(path, init, timeoutMs = FETCH_TIMEOUT_MS) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const requestInit = controller === null ? init : { ...init, signal: init?.signal ?? controller.signal }
+      let timer = null
       try {
-        body = await response.json()
-      } catch {
-        body = null
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            try { controller?.abort() } catch {}
+            reject(new Error('请求超时，请检查网络连接或稍后重试。'))
+          }, timeoutMs)
+          timer?.unref?.()
+        })
+        const response = await Promise.race([fetch(path, requestInit), timeoutPromise])
+        let body = null
+        try {
+          body = await response.json()
+        } catch {
+          body = null
+        }
+        return { ok: response.ok, status: response.status, body }
+      } catch (error) {
+        if (error?.name === 'AbortError') {
+          throw new Error('请求超时，请检查网络连接或稍后重试。')
+        }
+        throw error
+      } finally {
+        if (timer !== null) clearTimeout(timer)
       }
-      return { ok: response.ok, status: response.status, body }
     }
 
     /** The session's model directory, when the shell provides one. */
@@ -576,6 +616,13 @@ window.__ModuleLoader__.load({
     const INDICATOR_KEY = 'opendesign-runway.indicator'
     const REFRESH_SECONDS_KEY = 'opendesign-runway.refreshSeconds'
     const DETAIL_PREFS_KEY = 'opendesign-runway.detailDisplay'
+    const SOURCE_PREF_KEY = 'opendesign-runway.source'
+    const SOURCE_MODES = Object.freeze(['auto', 'cookie', 'control'])
+    const SOURCE_LABELS = Object.freeze({
+      auto: '自动（优先浏览器会话）',
+      cookie: '仅浏览器会话',
+      control: '仅本机 controlKey',
+    })
     const PLAN_DATE_LABELS = Object.freeze({ days: '剩余天数', date: '到期时间', hidden: '隐藏' })
     const PLAN_DATE_MODES = Object.freeze(Object.keys(PLAN_DATE_LABELS))
     const DETAIL_TOGGLES = Object.freeze({
@@ -645,13 +692,26 @@ window.__ModuleLoader__.load({
      * would not re-render the pill until the next poll.
      */
     const prefs = (() => {
-      let state = {
+      const readAll = () => ({
         mode: readStoredMode(),
         indicator: readStored(INDICATOR_KEY, INDICATOR_MODES, 'ring'),
         refreshSeconds: readStored(REFRESH_SECONDS_KEY, REFRESH_OPTIONS, String(DEFAULT_REFRESH_SECONDS)),
+        source: readStored(SOURCE_PREF_KEY, SOURCE_MODES, 'auto'),
         details: readStoredDetails(),
-      }
+      })
+      let state = readAll()
       const listeners = new Set()
+      const notify = () => { for (const listener of listeners) listener() }
+      const watchedKeys = new Set([PILL_MODE_KEY, INDICATOR_KEY, REFRESH_SECONDS_KEY, DETAIL_PREFS_KEY, SOURCE_PREF_KEY])
+      try {
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('storage', (event) => {
+            if (event?.key !== null && event?.key !== undefined && !watchedKeys.has(event.key)) return
+            state = readAll()
+            notify()
+          })
+        }
+      } catch {}
       return {
         subscribe(listener) {
           listeners.add(listener)
@@ -666,8 +726,9 @@ window.__ModuleLoader__.load({
           if (Object.hasOwn(patch, 'mode')) writeStored(PILL_MODE_KEY, state.mode)
           if (Object.hasOwn(patch, 'indicator')) writeStored(INDICATOR_KEY, state.indicator)
           if (Object.hasOwn(patch, 'refreshSeconds')) writeStored(REFRESH_SECONDS_KEY, state.refreshSeconds)
+          if (Object.hasOwn(patch, 'source')) writeStored(SOURCE_PREF_KEY, state.source)
           if (patch.details) writeStored(DETAIL_PREFS_KEY, JSON.stringify(details))
-          for (const listener of listeners) listener()
+          notify()
         },
       }
     })()
@@ -834,9 +895,19 @@ window.__ModuleLoader__.load({
       if (exhaustAt >= resetAt) return { text: '照此速度能撑到重置', tone: 'ok' }
       const minutes = (exhaustAt - now) / 60_000
       if (minutes <= 0) return { text: '按上次读数估计，预计耗尽时间已过', tone: 'warn' }
-      const eta = minutes < 1 ? '不到 1 分钟' : minutes < 60
-        ? `约 ${Math.round(minutes)} 分钟`
-        : `约 ${Math.round(minutes / 60)} 小时`
+      let eta
+      if (minutes < 1) {
+        eta = '不到 1 分钟'
+      } else if (minutes < 60) {
+        eta = `约 ${Math.round(minutes)} 分钟`
+      } else if (minutes < 24 * 60) {
+        eta = `约 ${Math.round(minutes / 60)} 小时`
+      } else {
+        const totalHours = Math.round(minutes / 60)
+        const days = Math.floor(totalHours / 24)
+        const remHours = totalHours % 24
+        eta = remHours === 0 ? `约 ${days} 天` : `约 ${days} 天 ${remHours} 小时`
+      }
       return { text: `照此速度，${eta}后耗尽`, tone: 'warn' }
     }
 
@@ -847,17 +918,23 @@ window.__ModuleLoader__.load({
       const remainingHours = details.reset ? hoursUntil(entry.resetAt) : null
       // "3 小时后重置" answers when, but not what the reader actually wants to
       // know: whether waiting is worth it. The clock time goes in the tooltip.
-      const resetText = remainingHours === null || remainingHours < 0
-        ? null
-        : remainingHours < 1 / 60
-          ? '即将重置'
-          : remainingHours < 1
-            // Under an hour, "less than 1 hour" is not something anyone can act
-            // on; the minute count is.
-            ? `${Math.max(1, Math.round(remainingHours * 60))} 分钟后重置`
-            : remainingHours < 24
-              ? `${Math.round(remainingHours)} 小时后重置`
-              : `${Math.round(remainingHours / 24)} 天后重置`
+      let resetText = null
+      if (remainingHours !== null && remainingHours >= 0) {
+        if (remainingHours < 1 / 60) {
+          resetText = '即将重置'
+        } else if (remainingHours < 1) {
+          resetText = `${Math.max(1, Math.round(remainingHours * 60))} 分钟后重置`
+        } else if (remainingHours < 6) {
+          const totalMinutes = Math.round(remainingHours * 60)
+          const hPart = Math.floor(totalMinutes / 60)
+          const mPart = totalMinutes % 60
+          resetText = mPart === 0 ? `${hPart} 小时后重置` : `${hPart} 小时 ${mPart} 分后重置`
+        } else if (remainingHours < 24) {
+          resetText = `${Math.round(remainingHours)} 小时后重置`
+        } else {
+          resetText = `${Math.round(remainingHours / 24)} 天后重置`
+        }
+      }
       const credits = entry.credits ?? {}
       const creditText = details.credits && credits.remaining != null
         ? `Credits ${count(credits.remaining)} / ${count(credits.limit)}`
@@ -1002,12 +1079,20 @@ window.__ModuleLoader__.load({
     const TAB_ID = Math.random().toString(36).slice(2)
     const credentialListeners = new Set()
     let credentialChannel = null
+    function dropCacheIfMismatched(nextTag) {
+      if (typeof nextTag !== 'string' || nextTag === '') {
+        clearCachedSnapshot()
+        return
+      }
+      const existing = readCachedSnapshot()
+      if (existing !== null && existing.credentialTag !== nextTag) clearCachedSnapshot()
+    }
     try {
       if (typeof BroadcastChannel === 'function') {
         credentialChannel = new BroadcastChannel(CREDENTIAL_CHANNEL)
         credentialChannel.onmessage = (event) => {
-          clearCachedSnapshot()
           const message = event.data !== null && typeof event.data === 'object' ? event.data : {}
+          dropCacheIfMismatched(message.credentialTag)
           for (const listener of credentialListeners) listener(message)
         }
       }
@@ -1016,15 +1101,32 @@ window.__ModuleLoader__.load({
       credentialListeners.add(listener)
       return () => { credentialListeners.delete(listener) }
     }
-    function publishCredentialChange(kind) {
-      clearCachedSnapshot()
-      const message = { kind, origin: TAB_ID, at: Date.now() }
+    function publishCredentialChange(kind, credentialTag = null) {
+      dropCacheIfMismatched(credentialTag)
+      const message = { kind, origin: TAB_ID, at: Date.now(), credentialTag }
       try { credentialChannel?.postMessage(message) } catch {}
       for (const listener of credentialListeners) listener(message)
     }
 
-    function snapshotPath(force, seconds) {
-      return `${PATHS.snapshot}?interval=${seconds}${force ? '&refresh=1' : ''}`
+    /** Transient failures keep the last healthy reading of the same account visible. */
+    function isTransientFailure(status) {
+      return status === 'network-error'
+        || status === 'rate-limited'
+        || status === 'http-error'
+        || status === 'parse-failed'
+    }
+
+    /** Dynamic staleness threshold so a 5m/10m refresh cadence does not false-alarm at 3m. */
+    function staleThresholdMs(refreshSeconds) {
+      const intervalMs = Number(refreshSeconds) * 1000
+      return Number.isFinite(intervalMs) && intervalMs > 0
+        ? Math.max(STALE_AFTER_MS, intervalMs + 60_000)
+        : STALE_AFTER_MS
+    }
+
+    function snapshotPath(force, seconds, source = 'auto') {
+      const sourceQuery = source && source !== 'auto' ? `&source=${encodeURIComponent(source)}` : ''
+      return `${PATHS.snapshot}?interval=${seconds}${force ? '&refresh=1' : ''}${sourceQuery}`
     }
 
     function pollSnapshot(read, intervalMs) {
@@ -1055,7 +1157,7 @@ window.__ModuleLoader__.load({
       let periodText = period
       if (period !== null && details.planDate === 'days') {
         const days = Math.max(0, Math.ceil((end - Date.now()) / 86_400_000))
-        periodText = `${days} ${days === 1 ? 'day' : 'days'} left`
+        periodText = days === 0 ? (cancelling ? '今日到期' : '今日续期') : `剩余 ${days} 天`
       }
       return h('div', { className: 'ql-account' }, [
         tier ? h('span', { key: 'tier', className: 'ql-plan-tier', title: `套餐 ${tier}` }, tier) : null,
@@ -1075,25 +1177,28 @@ window.__ModuleLoader__.load({
       const provider = useProvider(directoryFor(props.directories, props.sessionId))
       const cached = React.useMemo(readCachedSnapshot, [])
       const [snapshot, setSnapshot] = React.useState(cached === null ? null : cached.body)
-      // Only a cache that has visibly aged is flagged. A fresh cache is what the
-      // next read is about to return anyway, and a badge on every open trains the
-      // reader to ignore it.
-      const [stale, setStale] = React.useState(
-        cached !== null && Date.now() - cached.at > STALE_AFTER_MS,
-      )
       const [open, setOpen] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      const [fetching, setFetching] = React.useState(false)
+      const [signingIn, setSigningIn] = React.useState(false)
+      const [loginPolling, setLoginPolling] = React.useState(false)
       const [error, setError] = React.useState(null)
-      const { mode, indicator, refreshSeconds, details } = usePrefs()
+      const [, setClockTick] = React.useState(0)
+      const { mode, indicator, refreshSeconds, source, details } = usePrefs()
       const anchor = React.useRef(null)
       const requestSeq = React.useRef(0)
       const seenEpoch = React.useRef(null)
+      const snapshotRef = React.useRef(snapshot)
+      const lastWakeAt = React.useRef(0)
+      const loginSeenActive = React.useRef(false)
+      snapshotRef.current = snapshot
 
       const load = React.useCallback(async (refresh) => {
         if (provider === null) return
         const seq = ++requestSeq.current
+        setFetching(true)
         try {
-          const result = await call(snapshotPath(refresh, refreshSeconds))
+          const result = await call(snapshotPath(refresh, refreshSeconds, source))
           const body = result.ok ? result.body : null
           if (body == null || typeof body.reading !== 'object' || body.reading === null
             || typeof body.credentialTag !== 'string') {
@@ -1107,34 +1212,85 @@ window.__ModuleLoader__.load({
           if (typeof body.epoch === 'number') seenEpoch.current = body.epoch
           const previous = readCachedSnapshot()
           if (previous !== null && previous.credentialTag !== body.credentialTag) clearCachedSnapshot()
-          setSnapshot(body)
-          const sampledAt = typeof body.reading.queriedAt === 'number'
-            ? body.reading.queriedAt
-            : (typeof body.asOf === 'number' ? body.asOf : Date.now())
-          setStale(Date.now() - sampledAt > STALE_AFTER_MS)
-          setError(null)
+
+          const current = snapshotRef.current
+          const keepHealthy = body.reading.status !== 'ok'
+            && isTransientFailure(body.reading.status)
+            && current?.reading?.status === 'ok'
+            && current?.credentialTag === body.credentialTag
+
+          if (keepHealthy) {
+            setError(`${body.reading.message ?? '暂时无法刷新额度。'} 当前显示上次读数。`)
+          } else {
+            setSnapshot(body)
+            setError(null)
+          }
           if (body.reading.status === 'ok') writeCachedSnapshot(body)
         } catch (cause) {
-          if (seq === requestSeq.current) setError(cause instanceof Error ? cause.message : String(cause))
+          if (seq === requestSeq.current) {
+            const msg = cause instanceof TypeError
+              ? '无法连接 DSH。'
+              : (cause instanceof Error && cause.message !== '' ? cause.message : String(cause))
+            setError(snapshotRef.current?.reading?.status === 'ok' ? `${msg} 当前显示上次读数。` : msg)
+          }
+        } finally {
+          if (seq === requestSeq.current) setFetching(false)
         }
-      }, [provider, refreshSeconds])
+      }, [provider, refreshSeconds, source])
 
       React.useEffect(() => {
         if (provider === null) return undefined
+        const interval = loginPolling ? LOGIN_POLL_MS : Number(refreshSeconds) * 1000
         return pollSnapshot(() => {
-          if (document.visibilityState === 'visible') return load(false)
-        }, Number(refreshSeconds) * 1000)
-      }, [provider, load, refreshSeconds])
+          if (loginPolling || document.visibilityState === 'visible') return load(false)
+        }, interval)
+      }, [provider, load, refreshSeconds, loginPolling])
+
+      React.useEffect(() => {
+        if (!loginPolling) return undefined
+        const state = snapshot?.login?.state
+        if (state === 'starting' || state === 'pending') {
+          loginSeenActive.current = true
+          return undefined
+        }
+        if (state === 'success') {
+          loginSeenActive.current = false
+          setLoginPolling(false)
+          publishCredentialChange('login', snapshot?.credentialTag ?? null)
+          return undefined
+        }
+        if (loginSeenActive.current && (state === 'failed' || state === 'idle')) {
+          loginSeenActive.current = false
+          setLoginPolling(false)
+        }
+        return undefined
+      }, [loginPolling, snapshot?.login?.state, snapshot?.credentialTag])
+
+      React.useEffect(() => {
+        if (!loginPolling) return undefined
+        // Hard safety cap so quick-login polling never runs forever if host status is lost.
+        const cap = setTimeout(() => {
+          loginSeenActive.current = false
+          setLoginPolling(false)
+        }, 6 * 60_000)
+        cap?.unref?.()
+        return () => clearTimeout(cap)
+      }, [loginPolling])
 
       React.useEffect(() => {
         if (provider === null) return undefined
-        return subscribeCredentialChange(() => {
+        return subscribeCredentialChange((message) => {
+          // If this pill itself just received the fresh post-login snapshot, keep it.
+          if (message?.origin === TAB_ID && message?.kind === 'login'
+            && typeof message.credentialTag === 'string'
+            && snapshotRef.current?.credentialTag === message.credentialTag) {
+            return
+          }
           // Drop the old account's numbers and any reply still in flight, then
           // read the current account right away instead of waiting for a poll.
           requestSeq.current += 1
           seenEpoch.current = null
           setSnapshot(null)
-          setStale(false)
           setError(null)
           void load(false)
         })
@@ -1143,35 +1299,80 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (provider === null) return undefined
         const wake = () => {
-          if (document.visibilityState === 'visible') void load(false)
+          if (document.visibilityState !== 'visible') return
+          const now = Date.now()
+          // Coalesce paired visibilitychange + focus events fired on the same window switch.
+          if (now - lastWakeAt.current < 500) return
+          lastWakeAt.current = now
+          void load(false)
+        }
+        const onOnline = () => {
+          if (document.visibilityState === 'visible') void load(true)
         }
         document.addEventListener('visibilitychange', wake)
         window.addEventListener('focus', wake)
+        window.addEventListener('online', onOnline)
         return () => {
           document.removeEventListener('visibilitychange', wake)
           window.removeEventListener('focus', wake)
+          window.removeEventListener('online', onOnline)
         }
       }, [provider, load])
 
       React.useEffect(() => {
         if (!open) return undefined
+        // If any quota window already passed its reset timestamp, pull a fresh reading.
+        const currentWindows = Array.isArray(snapshotRef.current?.reading?.windows)
+          ? snapshotRef.current.reading.windows
+          : []
+        if (currentWindows.some((w) => typeof w.resetAt === 'string' && Date.parse(w.resetAt) <= Date.now())) {
+          void load(true)
+        }
         const onKey = (event) => { if (event.key === 'Escape') setOpen(false) }
         const onDown = (event) => {
           if (anchor.current !== null && !anchor.current.contains(event.target)) setOpen(false)
         }
+        const clockTimer = setInterval(() => setClockTick((n) => n + 1), CLOCK_TICK_MS)
         document.addEventListener('keydown', onKey)
         document.addEventListener('mousedown', onDown)
         return () => {
+          clearInterval(clockTimer)
           document.removeEventListener('keydown', onKey)
           document.removeEventListener('mousedown', onDown)
         }
-      }, [open])
+      }, [open, load])
 
       async function refreshNow() {
         if (busy) return
         setBusy(true)
         await load(true)
         setBusy(false)
+      }
+
+      async function quickSignIn() {
+        if (signingIn) return
+        setSigningIn(true)
+        setError(null)
+        try {
+          const result = await call(PATHS.login, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          })
+          if (!result.ok || !result.body?.status) throw new Error('无法启动登录窗口。')
+          if (result.body.availability?.available === false) {
+            setError(result.body.availability.reason)
+          } else if (result.body.status.state === 'failed') {
+            setError(result.body.status.message ?? '无法启动登录窗口。')
+          } else {
+            setLoginPolling(true)
+            setError('已打开临时登录窗口，完成登录后会自动更新。')
+          }
+        } catch (cause) {
+          setError(cause instanceof Error && cause.message !== '' ? cause.message : '无法启动登录窗口。')
+        } finally {
+          setSigningIn(false)
+        }
       }
 
       // Hooks always run; only the output is gated, so a provider switch cannot
@@ -1185,6 +1386,16 @@ window.__ModuleLoader__.load({
       const latestCall = Array.isArray(usage?.recent) ? usage.recent[0] : null
       const text = pillText(snapshot, mode)
       const pct = pillPercent(windows, mode)
+      const sampledAt = typeof reading?.queriedAt === 'number'
+        ? reading.queriedAt
+        : (typeof snapshot?.asOf === 'number' ? snapshot.asOf : null)
+      const aged = reading?.status === 'ok'
+        && sampledAt !== null
+        && Date.now() - sampledAt > staleThresholdMs(refreshSeconds)
+      const showRefreshing = (aged && fetching) || busy
+      const showAgedOnly = aged && !fetching && !busy
+      const canQuickLogin = (reading?.status === 'no-credential' || reading?.status === 'unauthorized')
+        && snapshot?.availability?.available !== false
       // Both controls off means the pill would be an empty box with no text, no
       // indicator, and no reason to click. Nothing is rendered at all.
       if (indicator === 'none' && text === '') return null
@@ -1204,10 +1415,13 @@ window.__ModuleLoader__.load({
           text === '' ? null : h('span', { key: 'text', className: 'ql-label' }, text),
           // The pill stays as narrow as it was: an aged cache marks the ring
           // instead of adding a word to the row.
-          stale ? h('span', {
+          showRefreshing ? h('span', {
             key: 'stale', className: 'ql-stale-mark', title: '显示的是上次读数，正在刷新',
-            'aria-label': '上次读数',
-          }) : null,
+            'aria-label': '正在刷新',
+          }) : (showAgedOnly ? h('span', {
+            key: 'aged', className: 'ql-stale-mark is-static', title: '显示的是较早读数',
+            'aria-label': '较早读数',
+          }) : null),
         ]),
 
         open ? h('div', {
@@ -1219,9 +1433,11 @@ window.__ModuleLoader__.load({
           h('div', { key: 'head', className: 'ql-head' }, [
             h('div', { key: 'heading', className: 'ql-heading' }, [
               h('span', { key: 't', className: 'ql-title' }, `${PROVIDER_LABEL} 额度`),
-              stale ? h('span', {
+              showRefreshing ? h('span', {
                 key: 'stale', className: 'ql-stale', 'aria-live': 'polite', title: '旧数据 · 正在刷新',
-              }, '正在刷新') : null,
+              }, '正在刷新') : (showAgedOnly ? h('span', {
+                key: 'aged', className: 'ql-stale is-aged', title: '当前显示的是较早读数',
+              }, '较早读数') : null),
             ]),
             h('a', {
               key: 'a',
@@ -1243,7 +1459,7 @@ window.__ModuleLoader__.load({
           today || latestCall ? h('div', { key: 'tail', className: 'ql-tail' }, [
             h('div', { key: 'sep', className: 'ql-sep' }),
             today ? h('div', { key: 'tok', className: 'ql-tokrow' }, [
-              h('span', { key: 'k', className: 'ql-tok-k' }, '今日 token'),
+              h('span', { key: 'k', className: 'ql-tok-k' }, '今日 Token'),
               h('span', { key: 'v', className: 'ql-tok-v' }, compactTokens((today.input ?? 0) + (today.output ?? 0))),
             ]) : null,
             latestCall ? h('div', { key: 'latest', className: 'ql-call' }, [
@@ -1261,13 +1477,22 @@ window.__ModuleLoader__.load({
           error !== null ? h('p', { key: 'err', className: 'ql-err' }, error) : null,
 
           h('div', { key: 'act', className: 'ql-actions' }, [
-            h('button', {
-              key: 'r',
-              type: 'button',
-              className: 'ql-btn',
-              disabled: busy,
-              onClick: () => { void refreshNow() },
-            }, busy ? '刷新中…' : '刷新'),
+            h('div', { key: 'btns', className: 'ql-actions-group' }, [
+              h('button', {
+                key: 'r',
+                type: 'button',
+                className: 'ql-btn',
+                disabled: busy,
+                onClick: () => { void refreshNow() },
+              }, busy ? '刷新中…' : '刷新'),
+              canQuickLogin ? h('button', {
+                key: 'login',
+                type: 'button',
+                className: 'ql-btn is-primary',
+                disabled: signingIn,
+                onClick: () => { void quickSignIn() },
+              }, signingIn ? '启动中…' : (reading?.status === 'unauthorized' ? '重新登录' : '去登录')) : null,
+            ]),
             h('span', {
               key: 'as',
               className: 'ql-sub',
@@ -1308,8 +1533,12 @@ window.__ModuleLoader__.load({
       const entries = rows.slice(0, RECENT_CALLS_LIMIT)
       const pages = Math.max(1, Math.ceil(entries.length / CALLS_PER_PAGE))
       const currentPage = Math.min(page, pages - 1)
-      if (page !== currentPage) setPage(currentPage)
+      React.useEffect(() => {
+        if (page > pages - 1) setPage(Math.max(0, pages - 1))
+      }, [page, pages])
       const start = currentPage * CALLS_PER_PAGE
+      const pageRows = entries.slice(start, start + CALLS_PER_PAGE)
+      const hasInitiator = pageRows.some((row) => typeof row.initiator === 'string' && row.initiator !== '')
       return h('section', { className: 'ql-settings-card', 'aria-label': '最近调用' }, [
         h('div', { key: 'head', className: 'ql-settings-head' }, [
           h('h3', { key: 'title', className: 'ql-settings-title' }, '最近调用'),
@@ -1321,9 +1550,9 @@ window.__ModuleLoader__.load({
           h('span', { key: 'time' }, '时间'),
         ]) : null,
         entries.length > 0 ? h('ul', { key: 'rows', className: 'ql-history' },
-          entries.slice(start, start + CALLS_PER_PAGE).map((row, index) => {
+          pageRows.map((row, index) => {
             const at = Date.parse(row.at)
-            const initiator = row.initiator || '未知'
+            const initiator = row.initiator || (hasInitiator ? '未知' : '—')
             return h('li', { key: `${row.at}-${start + index}` }, [
               h('span', { key: 'model', className: 'ql-history-model', title: row.model }, row.model),
               h('span', { key: 'initiator', className: 'ql-history-initiator', title: initiator }, [
@@ -1346,42 +1575,59 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsSection() {
-      const { mode, indicator, refreshSeconds, details } = usePrefs()
+      const { mode, indicator, refreshSeconds, source, details } = usePrefs()
       const cookieHintId = React.useId()
       // The last reading this browser saw, shown before the first fetch returns.
       // A settings page that opens empty for a second reads as broken, and the
       // numbers it is about to show are the ones from the last poll anyway.
       const cached = React.useMemo(readCachedSnapshot, [])
       const [snapshot, setSnapshot] = React.useState(cached === null ? null : cached.body)
-      const [refreshError, setRefreshError] = React.useState(null)
+      const [refreshError, setRefreshError] = React.useState('')
       const [refreshing, setRefreshing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
       const [busy, setBusy] = React.useState(false)
-      const [message, setMessage] = React.useState(null)
+      const [confirmLogout, setConfirmLogout] = React.useState(false)
+      const [message, setMessage] = React.useState(undefined)
+      const [, setClockTick] = React.useState(0)
       const requestId = React.useRef(0)
       const seenEpoch = React.useRef(null)
       const manualRefresh = React.useRef(false)
       const loginStateRef = React.useRef(null)
+      const snapshotRef = React.useRef(snapshot)
+      const lastWakeAt = React.useRef(0)
+      snapshotRef.current = snapshot
 
-      const refresh = React.useCallback(async (force = false) => {
-        if (manualRefresh.current) return
+      const refresh = React.useCallback(async (force = false, options = {}) => {
+        if (manualRefresh.current && options.bypassManualGuard !== true) return
         if (force) {
           manualRefresh.current = true
           setRefreshing(true)
         }
         const id = ++requestId.current
         try {
-          const result = await call(snapshotPath(force, refreshSeconds))
-          if (!result.ok || !result.body?.reading) throw new Error(`无法读取额度（HTTP ${result.status}）。`)
+          const result = await call(snapshotPath(force, refreshSeconds, source))
+          if (!result.ok || !result.body?.reading || typeof result.body.credentialTag !== 'string') {
+            throw new Error(`无法读取额度（HTTP ${result.status}）。`)
+          }
           const body = result.body
           if (id === requestId.current) {
             if (!(typeof body.epoch === 'number' && seenEpoch.current !== null && body.epoch < seenEpoch.current)) {
               if (typeof body.epoch === 'number') seenEpoch.current = body.epoch
               const previous = readCachedSnapshot()
-              if (previous !== null && typeof body.credentialTag === 'string'
-                && previous.credentialTag !== body.credentialTag) clearCachedSnapshot()
-              setSnapshot(body)
-              setRefreshError(null)
+              if (previous !== null && previous.credentialTag !== body.credentialTag) clearCachedSnapshot()
+
+              const current = snapshotRef.current
+              const keepHealthy = body.reading.status !== 'ok'
+                && isTransientFailure(body.reading.status)
+                && current?.reading?.status === 'ok'
+                && current?.credentialTag === body.credentialTag
+
+              if (keepHealthy) {
+                setRefreshError(body.reading.message ?? '暂时无法刷新额度。')
+              } else {
+                setSnapshot(body)
+                setRefreshError('')
+              }
               // Cache only a real reading: a failure must not overwrite the last
               // good numbers the next open would show.
               if (body.reading.status === 'ok') writeCachedSnapshot(body)
@@ -1398,42 +1644,82 @@ window.__ModuleLoader__.load({
             setRefreshing(false)
           }
         }
-      }, [refreshSeconds])
+      }, [refreshSeconds, source])
 
       const login = snapshot?.login ?? { state: 'idle' }
       const running = login.state === 'starting' || login.state === 'pending'
-      React.useEffect(() => pollSnapshot(refresh, running ? LOGIN_POLL_MS : Number(refreshSeconds) * 1000),
+      React.useEffect(() => pollSnapshot(() => {
+        // Keep polling during an interactive login even if the settings tab is
+        // behind the popup window; pause normal quota polls while hidden.
+        if (running || document.visibilityState === 'visible') return refresh(false)
+      }, running ? LOGIN_POLL_MS : Number(refreshSeconds) * 1000),
         [refresh, running, refreshSeconds])
 
-      React.useEffect(() => subscribeCredentialChange((message) => {
+      React.useEffect(() => {
+        const wake = () => {
+          if (document.visibilityState !== 'visible') return
+          const now = Date.now()
+          if (now - lastWakeAt.current < 500) return
+          lastWakeAt.current = now
+          void refresh(false)
+        }
+        const onOnline = () => {
+          if (document.visibilityState === 'visible') void refresh(true)
+        }
+        const clockTimer = setInterval(() => setClockTick((n) => n + 1), CLOCK_TICK_MS)
+        document.addEventListener('visibilitychange', wake)
+        window.addEventListener('focus', wake)
+        window.addEventListener('online', onOnline)
+        return () => {
+          clearInterval(clockTimer)
+          document.removeEventListener('visibilitychange', wake)
+          window.removeEventListener('focus', wake)
+          window.removeEventListener('online', onOnline)
+        }
+      }, [refresh])
+
+      React.useEffect(() => {
+        if (!confirmLogout) return undefined
+        const timer = setTimeout(() => setConfirmLogout(false), 4000)
+        timer?.unref?.()
+        return () => clearTimeout(timer)
+      }, [confirmLogout])
+
+      React.useEffect(() => subscribeCredentialChange((eventMessage) => {
         // This tab's own action already refreshes in place; only signals from
         // another tab clear what is shown here.
-        if (message?.origin === TAB_ID) return
+        if (eventMessage?.origin === TAB_ID) return
         seenEpoch.current = null
         requestId.current += 1
+        manualRefresh.current = false
+        setRefreshing(false)
         setSnapshot(null)
-        void refresh()
+        setRefreshError('')
+        void refresh(false, { bypassManualGuard: true })
       }), [refresh])
 
       // A sign-in that just completed changed the credential pair on the host;
-      // tell the pill and other tabs to drop the old account immediately.
+      // tell the pill and other tabs to drop the old account immediately without
+      // erasing the newly written cache for this account.
       React.useEffect(() => {
         const state = snapshot?.login?.state ?? null
         const was = loginStateRef.current
-        if (state === 'success' && (was === 'starting' || was === 'pending')) publishCredentialChange('login')
+        if (state === 'success' && (was === 'starting' || was === 'pending')) {
+          publishCredentialChange('login', snapshot?.credentialTag ?? null)
+        }
         loginStateRef.current = state
-      }, [snapshot?.login?.state])
+      }, [snapshot?.login?.state, snapshot?.credentialTag])
 
       async function signIn() {
         setBusy(true)
-        setMessage(null)
+        setMessage(undefined)
         try {
           const result = await call(PATHS.login, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
           if (!result.ok || !result.body?.status) throw new Error()
           if (result.body.availability?.available === false) {
             setMessage({ kind: 'bad', text: result.body.availability.reason })
           }
-          await refresh()
+          await refresh(false, { bypassManualGuard: true })
         } catch {
           setMessage({ kind: 'bad', text: '无法启动登录窗口。' })
         } finally {
@@ -1443,11 +1729,11 @@ window.__ModuleLoader__.load({
 
       async function cancel() {
         setBusy(true)
-        setMessage(null)
+        setMessage(undefined)
         try {
           const result = await call(PATHS.login, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cancel: true }) })
           if (!result.ok || !result.body?.cancelled) throw new Error()
-          await refresh()
+          await refresh(false, { bypassManualGuard: true })
         } catch {
           setMessage({ kind: 'bad', text: '无法取消登录。' })
         } finally {
@@ -1460,7 +1746,7 @@ window.__ModuleLoader__.load({
         const value = draft.trim()
         if (value === '' || busy || running || refreshing) return
         setBusy(true)
-        setMessage(null)
+        setMessage(undefined)
         try {
           const result = await call(PATHS.credential, {
             method: 'POST',
@@ -1471,7 +1757,7 @@ window.__ModuleLoader__.load({
             setDraft('')
             setMessage({ kind: 'ok', text: 'Cookie 已保存并通过验证。' })
             publishCredentialChange('bind')
-            await refresh()
+            await refresh(false, { bypassManualGuard: true })
           } else {
             setMessage({ kind: 'bad', text: result.body?.message ?? `无法保存 Cookie（HTTP ${result.status}）。` })
           }
@@ -1483,8 +1769,9 @@ window.__ModuleLoader__.load({
       }
 
       async function forget() {
+        setConfirmLogout(false)
         setBusy(true)
-        setMessage(null)
+        setMessage(undefined)
         try {
           const result = await call(PATHS.logout, { method: 'POST' })
           if (!result.ok || !result.body?.ok) {
@@ -1493,12 +1780,22 @@ window.__ModuleLoader__.load({
           }
           setMessage({ kind: 'ok', text: '已清除本机浏览器会话。' })
           publishCredentialChange('logout')
-          await refresh()
+          await refresh(false, { bypassManualGuard: true })
         } catch {
           setMessage({ kind: 'bad', text: '无法清除本机浏览器会话。' })
         } finally {
           setBusy(false)
         }
+      }
+
+      function changeSource(nextSource) {
+        if (nextSource === source) return
+        seenEpoch.current = null
+        requestId.current += 1
+        setSnapshot(null)
+        setRefreshError('')
+        prefs.set({ source: nextSource })
+        publishCredentialChange('source')
       }
 
       const session = snapshot?.session
@@ -1511,9 +1808,11 @@ window.__ModuleLoader__.load({
       const healthy = reading?.status === 'ok'
       const windows = Array.isArray(reading?.windows) ? reading.windows : []
       const today = healthy ? reading.usage?.today : null
+      const byModel = healthy && Array.isArray(reading.usage?.byModel) ? reading.usage.byModel : []
       const recent = healthy && Array.isArray(reading.usage?.recent) ? reading.usage.recent : []
+      const accountLabel = reading?.identity?.account ?? null
       const historyEmpty = !reading ? (refreshError ? '暂时无法读取调用记录。' : '正在读取调用记录…')
-        : !session?.set ? '连接 OpenDesign 浏览器会话后可查看调用记录。'
+        : (!session?.set || source === 'control') ? '连接 OpenDesign 浏览器会话后可查看调用记录。'
         : reading.usageError || !healthy ? '暂时无法读取调用记录。' : '暂无调用记录。'
       // Cached snapshots keep the original reading's timestamp across polls.
       const readAt = reading?.queriedAt ?? snapshot?.asOf
@@ -1523,6 +1822,17 @@ window.__ModuleLoader__.load({
       const previewPct = pillPercent(windows, mode)
       const hidden = indicator === 'none' && previewText === ''
       const credentialBusy = busy || running || refreshing
+
+      const todayMetaParts = []
+      if (today) {
+        if (typeof today.requests === 'number' && today.requests > 0) todayMetaParts.push(`今日 ${today.requests} 次调用`)
+        if (typeof today.cacheRead === 'number' && today.cacheRead > 0) {
+          const savedPart = typeof today.cacheSaved === 'number' && today.cacheSaved >= 0.01
+            ? `（省 ${money(today.cacheSaved)}）`
+            : ''
+          todayMetaParts.push(`缓存读取 ${compactTokens(today.cacheRead)}${savedPart}`)
+        }
+      }
 
       return h('div', { className: 'ql-settings' }, [
         h('section', { key: 'overview', className: 'ql-settings-card', 'aria-label': '额度概览' }, [
@@ -1548,9 +1858,23 @@ window.__ModuleLoader__.load({
               })))
               : h('p', { key: 'no-windows', className: 'ql-settings-note' },
                 reading.channel === 'control' ? '当前来源仅提供钱包余额。' : '当前没有可显示的套餐窗口。'),
-            today ? h('div', { key: 'tok', className: 'ql-tokrow' }, [
-              h('span', { key: 'label', className: 'ql-tok-k' }, '今日 Token'),
-              h('span', { key: 'value', className: 'ql-tok-v' }, compactTokens((today.input ?? 0) + (today.output ?? 0))),
+            today ? h('div', { key: 'tok', className: 'ql-tok-block' }, [
+              h('div', { key: 'row', className: 'ql-tokrow' }, [
+                h('span', { key: 'label', className: 'ql-tok-k' }, '今日 Token'),
+                h('span', { key: 'value', className: 'ql-tok-v' }, compactTokens((today.input ?? 0) + (today.output ?? 0))),
+              ]),
+              todayMetaParts.length > 0
+                ? h('p', { key: 'sub', className: 'ql-tok-sub' }, todayMetaParts.join(' · '))
+                : null,
+              byModel.length > 0 ? h('details', { key: 'models', className: 'ql-settings-details' }, [
+                h('summary', { key: 'label' }, `按模型分布（${byModel.length} 个模型）`),
+                h('ul', { key: 'list', className: 'ql-models ql-settings-details-body' },
+                  byModel.slice(0, 8).map((row) => h('li', { key: row.model }, [
+                    h('span', { key: 'm', className: 'ql-models-name', title: row.model }, row.model),
+                    h('span', { key: 'r', className: 'ql-models-meta' }, `${row.requests} 次`),
+                    h('span', { key: 't', className: 'ql-models-meta' }, compactTokens((row.input ?? 0) + (row.output ?? 0))),
+                  ]))),
+              ]) : null,
             ]) : null,
           ] : (!refreshError ? h('p', { key: 'status', className: 'ql-settings-note', role: 'status' },
             reading ? (reading.message ?? '暂时读不到额度。') : '正在读取额度…') : null),
@@ -1607,7 +1931,9 @@ window.__ModuleLoader__.load({
           h('div', { key: 'head', className: 'ql-settings-head' }, [
             h('h3', { key: 'title', className: 'ql-settings-title' }, '账号连接'),
             h('span', { key: 'state', className: session?.set ? 'ql-connection-state is-on' : 'ql-connection-state' },
-              session?.set ? '浏览器会话已保存' : session ? '浏览器会话未保存' : '正在检测会话'),
+              session?.set
+                ? (accountLabel ? `浏览器会话已保存 · ${accountLabel}` : '浏览器会话已保存')
+                : session ? '浏览器会话未保存' : '正在检测会话'),
           ]),
           h('div', { key: 'actions', className: 'ql-connection-actions' }, [
             h('button', {
@@ -1626,10 +1952,14 @@ window.__ModuleLoader__.load({
                 : loginTone === 'ok' ? 'ql-settings-caption ql-settings-good' : 'ql-settings-caption',
             }, loginFeedback) : null,
           ]),
+          h(DisplayChoice, {
+            key: 'source-mode', label: '数据来源', options: SOURCE_MODES, value: source,
+            describe: (option) => SOURCE_LABELS[option], onChange: changeSource,
+          }),
           h('details', { key: 'manual', className: 'ql-settings-details' }, [
             h('summary', { key: 'label' }, '手动粘贴 Cookie'),
             h('form', { key: 'form', className: 'ql-settings-details-body', onSubmit: bind }, [
-              h('p', { key: 'hint', id: cookieHintId, className: 'ql-settings-note' }, '从浏览器复制完整的 Cookie 请求头，保存前会先验证。'),
+              h('p', { key: 'hint', id: cookieHintId, className: 'ql-settings-note' }, '从浏览器复制完整的 Cookie 请求头（带不带 Cookie: 前缀均可），保存前会先验证。'),
               h('div', { key: 'fields', className: 'ql-cookie-fields' }, [
                 h('input', {
                   key: 'cookie', className: 'ql-input', type: 'password', name: 'opendesign-cookie',
@@ -1648,16 +1978,26 @@ window.__ModuleLoader__.load({
             h('div', { key: 'body', className: 'ql-settings-details-body' }, [
               snapshot?.sourceLine ? h('p', { key: 'source-line', className: 'ql-settings-caption' }, snapshot.sourceLine) : null,
               h('p', { key: 'cookie', className: 'ql-settings-note' },
-                `浏览器会话${session?.set ? `已保存（尾号 ${session.tail}）` : session ? '未保存' : '正在检测'}，可读取套餐额度。`),
+                `浏览器会话${session?.set ? `已保存（${accountLabel ? `${accountLabel} · ` : ''}尾号 ${session.tail}）` : session?.error ? `读取失败（${session.error}）` : session ? '未保存' : '正在检测'}，可读取套餐额度与调用记录。`),
               h('p', { key: 'key', className: 'ql-settings-note' },
                 `controlKey${controlKey?.set ? ` 已找到（尾号 ${controlKey.tail}）` : controlKey ? ` 未找到${controlKey.reason ? ` · ${controlKey.reason}` : ''}` : ' 正在检测'}，仅用于读取钱包。`),
+              session?.set && controlKey?.set ? h('p', { key: 'dual-hint', className: 'ql-settings-note' },
+                '提示：浏览器会话与本机 controlKey 可能属于不同账号，浏览器会话失效时不会自动切到另一个账号。') : null,
             ]),
           ]),
           h('div', { key: 'links', className: 'ql-connection-links' }, [
             h('a', { key: 'dashboard', className: 'ql-link', href: DASHBOARD, target: '_blank', rel: 'noreferrer' }, '打开控制台 ↗'),
-            session?.set ? h('button', {
-              key: 'logout', type: 'button', className: 'ql-btn is-quiet', disabled: credentialBusy, onClick: forget,
-            }, '清除浏览器会话') : null,
+            session?.set ? (confirmLogout ? h('span', { key: 'confirm-logout', className: 'ql-confirm-group' }, [
+              h('button', {
+                key: 'confirm', type: 'button', className: 'ql-btn is-danger', disabled: credentialBusy, onClick: forget,
+              }, '确认清除'),
+              h('button', {
+                key: 'abort', type: 'button', className: 'ql-btn is-quiet', onClick: () => setConfirmLogout(false),
+              }, '取消'),
+            ]) : h('button', {
+              key: 'logout', type: 'button', className: 'ql-btn is-quiet', disabled: credentialBusy,
+              onClick: () => setConfirmLogout(true),
+            }, '清除浏览器会话')) : null,
           ]),
         ]),
       ])

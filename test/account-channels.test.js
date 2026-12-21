@@ -179,3 +179,72 @@ test('a control-only reading keeps its money summary separate from token usage',
     mock.restore()
   }
 })
+
+test('auto mode skips redundant control requests when cookie already returns plan windows', async (t) => {
+  const handler = (headers, path) => {
+    if (path === '/api/auth/get-session') {
+      return { body: { session: { id: 'session-a' }, user: { email: 'amber060@example.com' } } }
+    }
+    if (headers.cookie === 'session=account-a') {
+      if (path === '/api/v1/workspaces') return { body: { items: [{ workspaceId: 'wa', workspaceType: 'personal' }] } }
+      if (path.endsWith('/billing/coding-plan-usage')) return { body: { codingPlan: { tier: 'go', windows: [HOUR_WINDOW] } } }
+      if (path.endsWith('/wallet/balance')) return { body: { balanceUsd: '1.10' } }
+      if (path.startsWith('/api/v1/workspaces/wa/billing/usage')) return { body: { entries: [USAGE_ENTRY], hasMore: false } }
+      if (path === '/api/v1/billing/summary') return { body: { subscriptionStatus: 'active' } }
+    }
+    throw new Error(`control channel should not have been called: ${path}`)
+  }
+  const mock = mockHttps(t, handler)
+  try {
+    const reading = await readOpenDesign({ source: 'auto', cookie: 'session=account-a', controlKey: 'key-b' })
+    assert.equal(reading.status, 'ok')
+    assert.equal(reading.channel, 'cookie')
+    assert.equal(reading.identity.account, 'am***@example.com')
+    assert.equal(mock.paths.some(({ headers }) => headers.authorization !== undefined), false)
+  } finally {
+    mock.restore()
+  }
+})
+
+test('an expired browser cookie reports unauthorized instead of silently falling back to another account controlKey', async (t) => {
+  const handler = (headers, path) => {
+    if (path === '/api/auth/get-session') return { status: 200, body: null }
+    throw new Error(`controlKey account must not be queried when browser session expired: ${path}`)
+  }
+  const mock = mockHttps(t, handler)
+  try {
+    const reading = await readOpenDesign({ source: 'auto', cookie: 'session=expired-a', controlKey: 'key-b' })
+    assert.equal(reading.status, 'unauthorized')
+    assert.equal(reading.money, null)
+    assert.match(reading.message, /浏览器会话已失效/)
+  } finally {
+    mock.restore()
+  }
+})
+
+test('rate-limited and malformed 200 responses are classified accurately instead of no-credential or empty plan', async (t) => {
+  const mock429 = mockHttps(t, (_headers, path) => {
+    if (path === '/api/v1/workspaces') return { status: 429, body: { error: 'too many requests' } }
+    throw new Error(`unexpected ${path}`)
+  })
+  try {
+    const limited = await readOpenDesign({ source: 'auto', cookie: null, controlKey: 'key-b' })
+    assert.equal(limited.status, 'rate-limited')
+    assert.equal(limited.money, null)
+  } finally {
+    mock429.restore()
+  }
+
+  const mockMalformed = mockHttps(t, (_headers, path) => {
+    if (path === '/api/v1/workspaces') return { body: { items: [{ workspaceId: 'wb', workspaceType: 'personal' }] } }
+    if (path.endsWith('/billing/preflight')) return { body: { error: 'upstream_oops' } }
+    throw new Error(`unexpected ${path}`)
+  })
+  try {
+    const malformed = await readOpenDesign({ source: 'control', cookie: null, controlKey: 'key-b' })
+    assert.equal(malformed.status, 'parse-failed')
+    assert.equal(malformed.money, null)
+  } finally {
+    mockMalformed.restore()
+  }
+})

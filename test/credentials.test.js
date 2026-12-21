@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { KEYS, LEGACY_KEYS, readRecord, openDesignCookie, writeRecord, clearRecord, revokeCookie } from '../lib/credentials.js'
+import { KEYS, LEGACY_KEYS, readRecord, openDesignCookie, openDesignCookieState, writeRecord, clearRecord, revokeCookie } from '../lib/credentials.js'
 
 /** A credential service double backed by a Map. */
 function fakeCredentials(initial = {}) {
@@ -116,4 +116,19 @@ test('an own record without a cookie does not fall back to a legacy cookie', asy
 
 test('revoking without a credential service is an error, not a silent sign-out', async () => {
   await assert.rejects(() => revokeCookie(undefined), /凭据服务/)
+})
+
+test('a storage I/O error on the own key does not fall back to a legacy account cookie', async () => {
+  const credentials = {
+    async readRecord(key) {
+      if (key === KEYS['opendesign-session']) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      }
+      return { kind: 'grant', payload: { cookie: 'legacy=old-account' } }
+    },
+  }
+  const state = await openDesignCookieState(credentials)
+  assert.equal(state.cookie, null)
+  assert.ok(state.error instanceof Error)
+  assert.equal(await openDesignCookie(credentials), null)
 })

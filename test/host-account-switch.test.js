@@ -192,3 +192,89 @@ test('a sign-out whose marker cannot be written reports failure instead of ok', 
     host.dispose()
   }
 })
+
+test('transient network errors arm short backoff (~15s) instead of locking out for 5 minutes', async (t) => {
+  withAmrHome(t, { prod: { controlKey: KEY_A } })
+  const mock = t.mock.method(https, 'request', (_options) => {
+    const request = new EventEmitter()
+    request.setTimeout = () => {}
+    request.destroy = () => {}
+    request.end = () => queueMicrotask(() => request.emit('error', Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' })))
+    return request
+  })
+  syncBuiltinESMExports()
+  const host = createHost(fakeCredentials())
+  try {
+    const before = Date.now()
+    const body = await (await host.routes.get(PATHS.snapshot)(snapshotRequest())).json()
+    assert.equal(body.reading.status, 'network-error')
+    assert.equal(typeof body.cooldownUntil, 'number')
+    const waitMs = body.cooldownUntil - before
+    assert.ok(waitMs >= 10_000 && waitMs <= 25_000, `expected ~15s backoff, got ${waitMs}ms`)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    host.dispose()
+  }
+})
+
+test('credential route strips Cookie prefix and returns structured 500 JSON when store write fails', async (t) => {
+  const mock = t.mock.method(https, 'request', (options, callback) => {
+    assert.equal(options.headers.cookie, 'session=clean-val')
+    const req = new EventEmitter()
+    req.setTimeout = () => {}
+    req.destroy = () => {}
+    req.end = () => queueMicrotask(() => {
+      const res = new EventEmitter()
+      res.statusCode = 200
+      res.headers = {}
+      callback(res)
+      if (options.path === '/api/auth/get-session') res.emit('data', JSON.stringify({ session: { id: 's1' } }))
+      else if (options.path === '/api/v1/workspaces') res.emit('data', JSON.stringify({ items: [{ workspaceId: 'w1', workspaceType: 'personal' }] }))
+      else if (options.path.endsWith('/coding-plan-usage')) res.emit('data', JSON.stringify({ codingPlan: { tier: 'go', windows: [] } }))
+      else if (options.path.endsWith('/wallet/balance')) res.emit('data', JSON.stringify({ balanceUsd: '3.00' }))
+      else if (options.path.includes('/billing/usage')) res.emit('data', JSON.stringify({ entries: [] }))
+      else if (options.path === '/api/v1/billing/summary') res.emit('data', JSON.stringify({ subscriptionStatus: 'active' }))
+      res.emit('end')
+    })
+    return req
+  })
+  syncBuiltinESMExports()
+  const host = createHost(fakeCredentials({}, { writeError: new Error('disk full') }))
+  try {
+    const res = await host.routes.get(PATHS.credential)({
+      url: 'http://127.0.0.1/api/opendesign-runway/credential',
+      headers: { get: () => '127.0.0.1' },
+      json: async () => ({ cookie: '  Cookie: session=clean-val\r\n' }),
+    })
+    assert.equal(res.status, 500)
+    const body = await res.json()
+    assert.equal(body.ok, false)
+    assert.match(body.message, /写入本机凭据库失败/)
+    assert.match(body.message, /disk full/)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    host.dispose()
+  }
+})
+
+test('switching source query parameter advances epoch and updates credentialTag', async (t) => {
+  withAmrHome(t, { prod: { controlKey: KEY_A } })
+  const plane = mockPlane(t, { [KEY_A]: { workspaceId: 'wa', wallet: 10 } })
+  const host = createHost(fakeCredentials())
+  try {
+    const first = await (await host.routes.get(PATHS.snapshot)(snapshotRequest())).json()
+    const ctrlReq = {
+      url: 'http://127.0.0.1/api/opendesign-runway/snapshot?interval=60&source=control',
+      headers: { get: () => '127.0.0.1' },
+    }
+    const second = await (await host.routes.get(PATHS.snapshot)(ctrlReq)).json()
+    assert.equal(second.source, 'control')
+    assert.equal(second.epoch, first.epoch + 1)
+    assert.notEqual(second.credentialTag, first.credentialTag)
+  } finally {
+    plane.restore()
+    host.dispose()
+  }
+})
